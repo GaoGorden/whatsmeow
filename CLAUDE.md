@@ -183,6 +183,7 @@ Java Server 通过 Unix socket 向 Go 进程发送命令（Windows 与 Linux 一
 | `subscribepresence <jid>` | 订阅联系人在线状态（粘性订阅：即使断线发送失败也记录 JID，重连后 `ResubscribeAll` 补发；发送失败不再阻断，`ClearUnsubscribed` 始终执行）。**重加 JID（仍带退订标记）先协议退订（实测无效，best-effort）再订阅**；2s 内无推送则强制重连兜底（重连为唯一可靠重推机制） |
 | `unsubscribepresence <jid>` | **协议退订 + 软退订双层**：① 协议退订（`UnsubscribePresence` 发 `<presence type=unsubscribe>`，whatsmeow 上游无此 API，**实测无效**——服务器不响应停推→重推语义，仅 best-effort）；② 软退订（移出重订阅集 + 标记过滤 + 清空 PresenceCache）。删除/改号 observer 时由 Server 下发 |
 | `checkuser <phones...>` | 检查号码是否注册 WhatsApp |
+| `checklogin` | 回 `loginState`（`linked = cli.Store.ID != nil`）。Java 在每次 attach 后立刻发一次，用于发现「Go 的会话已被 `LoggedOut` 删除、但 `sub_user` 仍 `is_login`」的分裂态。🔴 判据必须是 `Store.ID`，**不是** `IsLoggedIn()`（后者只是 websocket 当前是否已认证，正常重启/断线窗口也是 false） |
 | `querypresence` | 回吐每 JID 订阅状态 + presence 新鲜度快照（合并 `PresenceManager.Snapshot()` 与 `PresenceCache.Snapshot()`），经 `presenceStatus` proto 返回，供 Web 管理后台判断监听有效性。**Server 实际下发**（`ProcessUtils` 里有调用点）（2026-09-23 核对） |
 | `freeosmemory` | 手动触发一次 `debug.FreeOSMemory()`，打印前后 `HeapSys / HeapInuse / HeapIdle` 与 `HeapIdle` 减少量。**2026-10-29 新增，纯测量工具**：用于实测「不重启到底能还多少 RSS」，走 `debug` 通道（`debug freeosmemory`），**没有定时任务、Java 侧无调用点**。⚠️ 可回收上限 = `heap 区域驻留 − 活堆` ≈ 1.9 MB/进程（碎片化后更少），**不要把它当成容量方案**——见 `doc/ls_server2内存昨日今日差异归因与daemon判活修复方案.md` §五 |
 | `getavatar <jid>` | 获取头像 URL |
@@ -432,6 +433,7 @@ Go 进程通过 `ProtoOutput()` 函数经 socket 输出 **`##PROTO##` 前缀的 
 | `MsgResubscribe` | `resubscribe` | 重连后重订阅结果 |
 | `MsgStreamReplaced` | `streamReplaced` | 被顶号（其他设备登录） |
 | `MsgLoggedOut` | `loggedOut` | 服务端登出 |
+| `MsgLoginState` | `loginState` | **attach 对账响应**（`checklogin` 命令）：`linked`（`Store.ID != nil`）。⚠️ 只在被问时发，不主动推送；老 Java 不认识该类型时会忽略 |
 | `MsgPresenceStatus` | `presenceStatus` | 每 JID 订阅状态 + presence 新鲜度快照（`querypresence` 命令响应）：`count` / `items[]`（每项 `jid` / `subscribed` + `PresenceCache` 的 latest/lastArrivalMs）。供 Web 管理后台判断监听有效性 |
 | `MsgDebugResult` | `debugResult` | 通用调试命令输出快照（`debug` 命令响应）：`cmd` / `args` / `output`（含命令期间捕获的 proto，截断至末 100KB）/ `ms` |
 
@@ -465,6 +467,8 @@ Go 进程通过 `ProtoOutput()` 函数经 socket 输出 **`##PROTO##` 前缀的 
   **Status 指标**（2026-09-22 追加 5 项）：`status_enabled`(总开关)、`status_observers`(过滤集合大小)、`status_pending`(**outbox 待确认条数**)、`status_dropped`(**累计丢弃数**)、`status_queue`(待处理队列长度)。判读：`status_dropped > 0` = **有动态永久丢失，需告警**；`status_pending` 长期不降 = Server 没在 ack（多半是旧版 Server 未部署 `statusack`）
 - **StreamReplaced 处理**：发送 Proto 通知 → `cli.Disconnect()` → `time.Sleep(3s)` → `os.Exit(42)`
 - **LoggedOut 处理**：发送 Proto 通知 → `cli.Disconnect()` → `time.Sleep(3s)` → `os.Exit(43)`
+  - **attach 对账（2026-11-27，B 方案）**：`loggedOut` 在 Java 断开窗口内无法送达（事件只走当前 socket，进程随后退出）；新进程 attach 后 Java 发 `checklogin`，Go 回 `loginState.linked=false`，Java 按登出收尾。覆盖「store 会话被 `Store.Delete()` 删除」的场景。⚠️ `StreamReplaced` 不删 store，`linked` 仍为 true，B 覆盖不到——需要 A 方案（`control-outbox` + ack 回放）或长断连判据。详见 `doc/生产问题记录.md` #24。
+  - **部署顺序（本特性）**：**Go 先、Java 后**。新 Go 只在被 `checklogin` 问到时才回 `loginState`；旧 Java 不会问。反过来（Java 先）老 Go 会对每个 attach 打 `Unknown command: checklogin`（虽只进 Tier 3.5，不触发重启，但会刷日志）。
 - **ViewOnce 超时保护**：下载 60 秒超时（`context.WithTimeout`），上传 60 秒超时（`viewOnceUploadTimeout`，经 `uploadFileToS3` 的 `timeout` 参数传入）（2026-09-23 核对）
 
 ### Go → Java（库级别日志 — 辅助）

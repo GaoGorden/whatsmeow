@@ -44,6 +44,10 @@ const (
 	MsgResubscribe    = "resubscribe"    // Result of auto-resubscribe after reconnect
 	MsgStreamReplaced = "streamReplaced" // Session taken over by another device
 	MsgLoggedOut      = "loggedOut"      // Logged out event from WhatsApp server
+	// MsgLoginState: attach 对账响应（`checklogin` 命令）。
+	// `linked=Store.ID != nil` 表示本地仍有已配对会话；**不要**用 cli.IsLoggedIn()，
+	// 那只是 websocket 当前是否已认证成功，正常重启/断线窗口也是 false。
+	MsgLoginState = "loginState"
 	MsgPresenceStatus = "presenceStatus" // 每 JID 订阅状态 + presence 新鲜度快照（querypresence 命令响应）
 	MsgDebugResult     = "debugResult"     // 通用调试命令输出快照（debug 命令响应）
 )

@@ -879,6 +879,14 @@ func handleCmd(cmd string, args []string) {
 		)
 		fmt.Println(resp)
 		fmt.Println(err)
+	case "checklogin":
+		// attach 对账：Java 在 attach 后问一次「本地还有没有已配对会话」。
+		// 只用于发现 sub_user=is_login 但 store 已被 LoggedOut 删除的分裂态；
+		// 断线重连/正常重启时必须仍返回 true，所以判据是 Store.ID 而非 IsLoggedIn()。
+		linked := cli != nil && cli.Store != nil && cli.Store.ID != nil
+		ProtoOutput(MsgLoginState, map[string]any{
+			"linked": linked,
+		})
 	case "checkuser":
 		if len(args) < 1 {
 			log.Errorf("Usage: checkuser <phone numbers...>")
