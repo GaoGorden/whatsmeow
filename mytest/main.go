@@ -417,13 +417,13 @@ func main() {
 			runtime.ReadMemStats(&m)
 			rss, pss, shared, dirty := readProcMem()
 			ProtoOutput(MsgHeartbeat, map[string]any{
-				"goroutines":  runtime.NumGoroutine(),
-				"mem_mb":      m.Alloc / 1024 / 1024,
-				"rss_mb":      rss,
-				"pss_mb":      pss,
-				"shared_mb":   shared,
+				"goroutines": runtime.NumGoroutine(),
+				"mem_mb":     m.Alloc / 1024 / 1024,
+				"rss_mb":     rss,
+				"pss_mb":     pss,
+				"shared_mb":  shared,
 				// 匿名内存（不可回收）：容量估算用它，RSS 会随 page cache 回收在节点间失真
-				"dirty_mb": dirty,
+				"dirty_mb":    dirty,
 				"subscribers": presenceMgr.Count(),
 				"uptime_sec":  time.Since(time.Unix(startupTime, 0)).Seconds(),
 				// LastSeen 健康（2026-11-23）：Java 汇总到 /inner/lastseenHealth，Proxy 据此判断
@@ -445,6 +445,9 @@ func main() {
 				"recover_pending": recoverOutboxCount(),
 				"recover_dropped": recoverDropped.Load(),
 				"recover_queue":   len(recoverQueue),
+				// Unseen 独立开关/集合（与 Recover 分开看）
+				"unseen_enabled":  unseenEnabled.Load(),
+				"unseen_contacts": unseenContacts.count(),
 			})
 		}
 	}()
@@ -726,6 +729,16 @@ func handleCmd(cmd string, args []string) {
 		// 只停采集，不删 outbox/已采数据（数据生命周期由 Java 的清理任务负责）
 		recoverEnabled.Store(false)
 		log.Infof("Recover disabled")
+	case "enable-unseen":
+		// Unseen 的独立开关 + 联系人集合（args = 纯号码列表，可空）。
+		// 与 Recover **互不影响**：这里不读写 recoverEnabled。
+		unseenContacts.replace(args)
+		unseenEnabled.Store(true)
+		log.Infof("Unseen enabled (%d contacts)", unseenContacts.count())
+	case "disable-unseen":
+		unseenEnabled.Store(false)
+		unseenContacts.replace(nil)
+		log.Infof("Unseen disabled")
 	case "recoverack":
 		// Java 落库成功后回执：args[0] 是 ackId（messageId|eventType|eventAt）
 		if len(args) >= 1 {
@@ -2462,7 +2475,7 @@ func handleDebug(args []string) {
 
 	// 恢复 stdout（之后子命令/后台 goroutine 的输出回到真实 stdout / go.log）
 	os.Stdout = oldStdout
-	_ = pw.Close() // 关闭写端 → 读端 io.Copy 收到 EOF
+	_ = pw.Close()       // 关闭写端 → 读端 io.Copy 收到 EOF
 	setDebugCapture(nil) // 停止 proto 捕获（此后 debugResult 自身与后台事件不再进缓冲）
 
 	if timedOut {

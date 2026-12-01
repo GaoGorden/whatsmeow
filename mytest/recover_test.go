@@ -1,8 +1,10 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
+	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -248,5 +250,69 @@ func TestMediaFitsDisk(t *testing.T) {
 			t.Fatalf("%s: mediaFitsDisk(%d, %v, %d) = %v, want %v",
 				tc.name, tc.free, tc.ok, tc.size, got, tc.want)
 		}
+	}
+}
+
+func TestUnseenContactSetAndObjectKey(t *testing.T) {
+	var s statusObserverSet
+	s.replace([]string{"+628123", "628456@s.whatsapp.net"})
+	if !s.contains(normalizeStatusJid("628123")) {
+		t.Fatalf("Unseen set should contain normalized 628123")
+	}
+	if !s.contains(normalizeStatusJid("628456")) {
+		t.Fatalf("Unseen set should contain normalized 628456")
+	}
+	if s.contains(normalizeStatusJid("628999")) {
+		t.Fatalf("Unseen set must not contain 628999")
+	}
+	if !strings.HasPrefix(unseenObjectKey("m1", "image/jpeg", ""), "whatsapp/unseen/") {
+		t.Fatalf("unseenObjectKey must use whatsapp/unseen/ prefix")
+	}
+	if !strings.HasPrefix(recoverObjectKey("m1", "image/jpeg", ""), "recover/") {
+		t.Fatalf("recoverObjectKey must keep recover/ prefix")
+	}
+	s.replace(nil)
+	if s.count() != 0 {
+		t.Fatalf("replace(nil) should clear set, got %d", s.count())
+	}
+}
+
+func TestRecoverClassifyLocationContactReaction(t *testing.T) {
+	loc := &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
+		DegreesLatitude:  proto.Float64(1.5),
+		DegreesLongitude: proto.Float64(2.5),
+		Name:             proto.String("Cafe"),
+		Address:          proto.String("Main St"),
+	}}
+	kind, _, _, _, _, _, text := recoverClassify(loc)
+	if kind != "location" || text != "Cafe" {
+		t.Fatalf("location classify = (%q,%q), want (location,Cafe)", kind, text)
+	}
+	if extra := recoverExtra(loc); !strings.Contains(extra, `"lat":1.5`) || !strings.Contains(extra, `"name":"Cafe"`) {
+		t.Fatalf("location extra missing fields: %s", extra)
+	}
+
+	contact := &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
+		DisplayName: proto.String("Alice"),
+		Vcard:       proto.String("BEGIN:VCARD"),
+	}}
+	kind, _, _, _, _, _, text = recoverClassify(contact)
+	if kind != "contact" || text != "Alice" {
+		t.Fatalf("contact classify = (%q,%q), want (contact,Alice)", kind, text)
+	}
+	if extra := recoverExtra(contact); !strings.Contains(extra, `"vcard":"BEGIN:VCARD"`) {
+		t.Fatalf("contact extra missing vcard: %s", extra)
+	}
+
+	reaction := &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
+		Key:  &waCommon.MessageKey{ID: proto.String("target-1")},
+		Text: proto.String("👍"),
+	}}
+	kind, _, _, _, _, _, text = recoverClassify(reaction)
+	if kind != "reaction" || text != "👍" {
+		t.Fatalf("reaction classify = (%q,%q), want (reaction,👍)", kind, text)
+	}
+	if extra := recoverExtra(reaction); !strings.Contains(extra, `"targetMessageId":"target-1"`) {
+		t.Fatalf("reaction extra missing target: %s", extra)
 	}
 }

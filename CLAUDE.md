@@ -200,6 +200,8 @@ Java Server 通过 Unix socket 向 Go 进程发送命令（Windows 与 Linux 一
 | `enable-recover` | 开启消息恢复采集（`recoverEnabled`，atomic.Bool）。**只在用户点过开始 + 有激活订单 + 已登录时**由 Java 显式下发；不要在连接建立时自动打开（与 `enable-view-once` 不同） |
 | `disable-recover` | 关闭采集。**只停采集，不删 outbox/已采数据**；订阅过期只发这一条、不清 `recover_started` |
 | `recoverack <ackId>` | Server 确认某条 `recoverMessage` 已终态落库 → 删除 `recover-outbox/{ackId}.json`。`ackId = messageId\|eventType\|eventAt`，**不能用 messageId**（同一消息可能有 edit/revoke 多个事件） |
+| `enable-unseen <号码...>` | Unseen 独立开关 + 联系人集合（空格分隔，纯号码）；与 `enable-recover` **互不影响**。空集合 = 开启但暂不采集 |
+| `disable-unseen` | 关闭 Unseen 并清空集合；**不改** Recover 的开关/集合 |
 | `debug <cmd> [args...]` | 调试包装器：把任意子命令重定向 stdout 后执行（20s 超时），连同期间捕获的 proto 一并经 `debugResult` proto 回吐（output 截断至末 100KB）。**Server 实际下发**（Web 调试控制台链路）（2026-09-23 核对） |
 
 ### 6. Status（动态）采集
@@ -321,6 +323,27 @@ outbox 的三个触发点：① 写入在 `publishStatus` 里**先落盘再 Noti
 - **部署顺序 Server 先于 Go**：新 Go 配旧 Server 会因收不到 `recoverack` 让 outbox 涨到上限。
 - 单测 `recover_test.go` 覆盖分类、编辑文本、view-once 判定、ackId 唯一性、扩展名推导。
 
+### 8. Unseen 采集（2026-12）
+
+与 Recover **复用同一套解析/下载/outbox**，但**开关、联系人集合、缓存、S3 前缀全部独立**：
+
+- `unseenEnabled atomic.Bool` + `unseenContacts`（`statusObserverSet`，元素为 `normalizeStatusJid`
+  后的 JID）。命令 `enable-unseen <号码...>` / `disable-unseen` **不读写** `recoverEnabled`。
+- `handleRecoverMessage`：`forRecover = recoverEnabled`；`forUnseen = unseenEnabled &&
+  unseenContacts.contains(normalizeStatusJid(chatID))`。两者都关直接 return；事件带
+  `recover` / `unseen` 两个布尔标记（可同时 true）。
+- 对象键分开：Recover `recover/{owner}/{messageId}{ext}`；Unseen `whatsapp/unseen/{owner}/{messageId}{ext}`。
+  同一消息两边都开时**下载一次、上传两份**，删任一缓存不会带走另一边的媒体。
+- 上传失败：Recover-only 仍走既有 `pending-upload`（Source=recover）；**Unseen 当前降级为
+  metadata-only（`unseenMediaSkipped=true`）**，不复用 Recover 的 pending 目录，避免两个 sink
+  互相拖累。后续如需可靠重传再单独加 Unseen pending。
+- 事件复用 `recoverMessage` + `recover-outbox/`；`ackId` 不变，一条事件一次 ack。
+- 心跳新增 `unseen_enabled` / `unseen_contacts`。
+- **新类型（Phase 3b）**：`recoverClassify` 已支持 location（含 live）/ contact(vCard) /
+  reaction；`recoverExtra` 输出 JSON（lat/lng/name/address、vcard、emoji/targetMessageId），
+  随事件 `extra` 上报。reaction 不新建消息：`messageId` 用目标消息 ID，**只给 Unseen**
+  （`recover=false, unseen=true`），Server 更新目标行 `extra_json`；目标不在缓存则丢弃。
+
 ## 库层目录结构（上游 + 定制）
 
 ```
@@ -428,7 +451,7 @@ Go 进程通过 `ProtoOutput()` 函数经 socket 输出 **`##PROTO##` 前缀的 
 | `MsgViewOnceEnabled` | `viewOnceEnabled` | ViewOnce 开关确认 |
 | `MsgPairError` | `pairError` | 配对错误。**Phase 2（2026-10-23）新增结构化字段**：`stage`(`pair_request`/`awaiting_code`/`pair_complete`/`connect`) / `reason`（机器码，如 `pair_hmac_mismatch`、`temp_banned`、`login_disconnected`）/ `status`（HTTP/IQ status 或 ban code 101–106，0 时不发）/ `elapsed_ms`（已出码按出码时刻算，未出码按 `pair-phone` 开始算）/ `code_issued` / `session_age_ms`（**2026-11-11 追加**：登录 websocket 从 `Connect` 起的存活毫秒数，未知时不发；Java 用它把「到点关闭」与「刚出码就断网」分开）。🔴 `error` 原文逐字不变（老 Java 只按文本分类；下发给 App 的 SSE 文案仍是 `"pair error"`） |
 | `MsgStatusFile` | `statusFile` | **Status（动态）条目上报**（2026-09-22 新增）：`statusId` / `observerId` / `pushName` / `kind`(text·image·video·audio) / `miniType` / `fileLength` / `seconds` / `text`（文案，产品要求保存）/ `objectKey` / `thumbKey` / `postedAt`。⚠️ **必须走 `PresenceCache.Notify`，不得裸 `ProtoOutput`**——裸输出拿不到掉线缓冲，Java 掉线期间会直接丢。⚠️ `kind` 为媒体但 `objectKey` 为空 = 该条媒体不可用（超 100MB 只报元数据，或磁盘水位降级），App 侧据此渲染 |
-| `MsgRecoverMessage` | `recoverMessage` | **消息恢复事件上报**（2026-11-05 新增）：`ackId` / `messageId` / `chatId` / `chatName` / `senderJid` / `eventType`(normal·revoke·edit·view_once) / `kind` / `text` / `originalText` / `objectKey` / `mime` / `size` / `seconds` / `fileName` / `mediaSkipped` / `postedAt` / `eventAt`。⚠️ 必须走 `PresenceCache.Notify` + `recover-outbox/`；ack 用 `ackId` 而非 messageId |
+| `MsgRecoverMessage` | `recoverMessage` | **消息恢复 / Unseen 事件上报**（2026-11-05；2026-12 加 Unseen）：`ackId` / `messageId` / `chatId` / `chatName` / `senderJid` / `eventType`(normal·revoke·edit·view_once) / `kind` / `text` / `originalText` / `objectKey`(Recover `recover/`) / `unseenObjectKey`(Unseen `whatsapp/unseen/`) / `mime` / `size` / `seconds` / `fileName` / `mediaSkipped` / `unseenMediaSkipped` / `recover` / `unseen` / `postedAt` / `eventAt`。⚠️ 必须走 `PresenceCache.Notify` + `recover-outbox/`；ack 用 `ackId` 而非 messageId。`recover`/`unseen` 两个标记可同时为 true，Server 按标记分别写两张表 |
 | `MsgHeartbeat` | `heartbeat` | 进程心跳（60s 间隔） |
 | `MsgResubscribe` | `resubscribe` | 重连后重订阅结果 |
 | `MsgStreamReplaced` | `streamReplaced` | 被顶号（其他设备登录） |

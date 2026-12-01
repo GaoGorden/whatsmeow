@@ -48,6 +48,12 @@ var (
 	// 与 enableViewOnce 的裸 bool 不同：必须 atomic（命令 goroutine 写、事件 goroutine 读）。
 	recoverEnabled atomic.Bool
 
+	// unseenEnabled / unseenContacts 是 **Unseen 自己的** 开关与联系人集合，
+	// 与 recoverEnabled 完全独立：停 Recover 不影响 Unseen，停 Unseen 也不影响 Recover。
+	// 服务端下发 enable-unseen <号码...> / disable-unseen；集合元素为 normalizeStatusJid 形式。
+	unseenEnabled  atomic.Bool
+	unseenContacts = &statusObserverSet{}
+
 	recoverSeen = newStatusSeenSet(recoverDedupMax)
 
 	// recoverQueue: 待下载/上传的媒体任务；文字与撤回/编辑直接发布，不入队。
@@ -82,7 +88,12 @@ var recoverReplayLast = struct {
 //     不能再走通用 receivedMessage（否则编辑会被当普通消息、原文被覆盖）；
 //   - false：普通/view-once 消息，调用方继续走通用处理（在线活动推断仍需要）。
 func handleRecoverMessage(evt *events.Message) bool {
-	if !recoverEnabled.Load() || evt == nil || evt.Message == nil {
+	if evt == nil || evt.Message == nil {
+		return false
+	}
+	recoverOn := recoverEnabled.Load()
+	unseenOn := unseenEnabled.Load()
+	if !recoverOn && !unseenOn {
 		return false
 	}
 	// bot 会话（Meta AI 等）整类排除：不采集，也不消费（通用 receivedMessage 照旧跑）。
@@ -107,6 +118,15 @@ func handleRecoverMessage(evt *events.Message) bool {
 		eventAt = time.Now().UnixMilli()
 	}
 
+	// 两条采集线共用同一套解析/下载，但**开关与过滤集合独立**：
+	// Recover 开启时是全量 1:1；Unseen 只采服务端下发的联系人集合。
+	chatID := recoverChatID(ctx, evt)
+	forRecover := recoverOn
+	forUnseen := unseenOn && unseenContacts.contains(normalizeStatusJid(chatID))
+	if !forRecover && !forUnseen {
+		return false
+	}
+
 	// ① ProtocolMessage 必须最先分流（RawMessage 才是未被规范化前的原文）
 	if pm := evt.RawMessage.GetProtocolMessage(); pm != nil {
 		switch pm.GetType() {
@@ -118,7 +138,7 @@ func handleRecoverMessage(evt *events.Message) bool {
 					publishRecover(map[string]any{
 						"ackId":     ackID,
 						"messageId": originalID,
-						"chatId":    recoverChatID(ctx, evt),
+						"chatId":    chatID,
 						"chatName":  recoverChatName(ctx, evt),
 						"senderJid": evt.Info.Sender.String(),
 						"eventType": "revoke",
@@ -126,6 +146,8 @@ func handleRecoverMessage(evt *events.Message) bool {
 						"text":      "",
 						"postedAt":  int64(0),
 						"eventAt":   eventAt,
+						"recover":   forRecover,
+						"unseen":    forUnseen,
 					})
 				}
 			}
@@ -153,20 +175,29 @@ func handleRecoverMessage(evt *events.Message) bool {
 						inner.GetLottieStickerMessage() != nil,
 						inner.GetEditedMessage() != nil)
 				}
+				if recoverUnseenOnlyKind(kind) {
+					forRecover = false
+				}
+				if !forRecover && !forUnseen {
+					return true
+				}
 				ackID := recoverAckID(originalID, "edit", eventAt)
 				if recoverSeen.mark(ackID) {
 					publishRecover(map[string]any{
 						"ackId":        ackID,
 						"messageId":    originalID,
-						"chatId":       recoverChatID(ctx, evt),
+						"chatId":       chatID,
 						"chatName":     recoverChatName(ctx, evt),
 						"senderJid":    evt.Info.Sender.String(),
 						"eventType":    "edit",
 						"kind":         kind,
 						"text":         text,
 						"originalText": "",
+						"extra":        recoverExtra(pm.GetEditedMessage()),
 						"postedAt":     int64(0),
 						"eventAt":      eventAt,
+						"recover":      forRecover,
+						"unseen":       forUnseen,
 					})
 				}
 			}
@@ -220,20 +251,29 @@ func handleRecoverMessage(evt *events.Message) bool {
 				decrypted.GetVideoMessage() != nil,
 				decrypted.GetDocumentMessage() != nil)
 		}
+		if recoverUnseenOnlyKind(kind) {
+			forRecover = false
+		}
+		if !forRecover && !forUnseen {
+			return true
+		}
 		ackID := recoverAckID(targetID, "edit", eventAt)
 		if recoverSeen.mark(ackID) {
 			publishRecover(map[string]any{
 				"ackId":        ackID,
 				"messageId":    targetID,
-				"chatId":       recoverChatID(ctx, evt),
+				"chatId":       chatID,
 				"chatName":     recoverChatName(ctx, evt),
 				"senderJid":    evt.Info.Sender.String(),
 				"eventType":    "edit",
 				"kind":         kind,
 				"text":         text,
 				"originalText": "",
+				"extra":        recoverExtra(decrypted),
 				"postedAt":     int64(0),
 				"eventAt":      eventAt,
+				"recover":      forRecover,
+				"unseen":       forUnseen,
 			})
 		}
 		return true
@@ -250,24 +290,40 @@ func handleRecoverMessage(evt *events.Message) bool {
 			if text == "" && kind == "unknown" {
 				log.Warnf("recover: IsEdit content unknown (message %s)", evt.Info.ID)
 			}
+			// location/contact/reaction 2026-12 起暂停采集（Unseen 与 Recover 同类型）。
+			if recoverUnseenOnlyKind(kind) {
+				return true
+			}
+			if !forRecover && !forUnseen {
+				return true
+			}
 			ackID := recoverAckID(evt.Info.ID, "edit", eventAt)
 			if recoverSeen.mark(ackID) {
 				publishRecover(map[string]any{
 					"ackId":        ackID,
 					"messageId":    evt.Info.ID,
-					"chatId":       recoverChatID(ctx, evt),
+					"chatId":       chatID,
 					"chatName":     recoverChatName(ctx, evt),
 					"senderJid":    evt.Info.Sender.String(),
 					"eventType":    "edit",
 					"kind":         kind,
 					"text":         text,
 					"originalText": "",
+					"extra":        recoverExtra(evt.Message),
 					"postedAt":     int64(0),
 					"eventAt":      eventAt,
+					"recover":      forRecover,
+					"unseen":       forUnseen,
 				})
 			}
 		}
 		return true
+	}
+
+	// ④ reaction：2026-12 PM 定案「Unseen 暂与 Recover 消息类型一致」，reaction 不采集；
+	// 通用 receivedMessage 仍要跑（在线活动推断）。
+	if evt.Message.GetReactionMessage() != nil {
+		return false
 	}
 
 	if evt.Info.ID == "" {
@@ -296,11 +352,18 @@ func handleRecoverMessage(evt *events.Message) bool {
 		// 无内容/未知类型：不归档；通用 receivedMessage 仍要跑
 		return false
 	}
+	// location/contact/reaction 2026-12 起暂停采集（Unseen 与 Recover 同类型）。
+	if recoverUnseenOnlyKind(kind) {
+		return false
+	}
+	if !forRecover && !forUnseen {
+		return false
+	}
 
 	job := &recoverJob{
 		messageID: evt.Info.ID,
 		ackID:     ackID,
-		chatID:    recoverChatID(ctx, evt),
+		chatID:    chatID,
 		chatName:  recoverChatName(ctx, evt),
 		senderJid: evt.Info.Sender.String(),
 		eventType: eventType,
@@ -312,7 +375,11 @@ func handleRecoverMessage(evt *events.Message) bool {
 		seconds:   seconds,
 		postedAt:  postedAt,
 		eventAt:   eventAt,
+		extra:     recoverExtra(evt.Message),
 		media:     media,
+		// 两条 sink 独立：一个事件可同时喂 Recover 与 Unseen，各自带自己的对象键。
+		forRecover: forRecover,
+		forUnseen:  forUnseen,
 	}
 	if job.chatID == "" {
 		// 解析不出号码就不归档：分组键为空会把所有未知联系人串成一行
@@ -320,7 +387,12 @@ func handleRecoverMessage(evt *events.Message) bool {
 		return false
 	}
 	if media != nil {
-		job.objectKey = recoverObjectKey(evt.Info.ID, mime, fileName)
+		if forRecover {
+			job.objectKey = recoverObjectKey(evt.Info.ID, mime, fileName)
+		}
+		if forUnseen {
+			job.unseenObjectKey = unseenObjectKey(evt.Info.ID, mime, fileName)
+		}
 	}
 	enqueueRecoverJob(job)
 	return false
@@ -388,7 +460,105 @@ func recoverClassify(m *waE2E.Message) (string, whatsmeow.DownloadableMessage, s
 	if p := m.GetPtvMessage(); p != nil {
 		return "ptv", p, p.GetMimetype(), "", p.GetFileLength(), p.GetSeconds(), p.GetCaption()
 	}
+	if l := m.GetLocationMessage(); l != nil {
+		text := l.GetName()
+		if text == "" {
+			text = l.GetAddress()
+		}
+		if text == "" {
+			text = "Location"
+		}
+		return "location", nil, "", "", 0, 0, text
+	}
+	if l := m.GetLiveLocationMessage(); l != nil {
+		text := l.GetCaption()
+		if text == "" {
+			text = "Live location"
+		}
+		return "location", nil, "", "", 0, 0, text
+	}
+	if c := m.GetContactMessage(); c != nil {
+		return "contact", nil, "", "", 0, 0, c.GetDisplayName()
+	}
+	if cs := m.GetContactsArrayMessage(); cs != nil {
+		if n := len(cs.GetContacts()); n == 1 {
+			return "contact", nil, "", "", 0, 0, cs.GetContacts()[0].GetDisplayName()
+		}
+		return "contact", nil, "", "", 0, 0, strconv.Itoa(len(cs.GetContacts())) + " contacts"
+	}
+	if r := m.GetReactionMessage(); r != nil {
+		return "reaction", nil, "", "", 0, 0, r.GetText()
+	}
 	return "", nil, "", "", 0, 0, ""
+}
+
+// recoverUnseenOnlyKind 标记 2026-12 起暂停采集的 kind（location/contact/reaction）。
+// 解析函数仍保留，便于后续恢复；但事件入口直接丢弃，两个 sink 都不写。
+func recoverUnseenOnlyKind(kind string) bool {
+	return kind == "location" || kind == "contact" || kind == "reaction"
+}
+
+// recoverExtra 返回结构化 JSON（location/contact/reaction）；其它类型为空串。
+// 外层可能包着 EditedMessage / botInvokeMessage 等，先解开再取。
+func recoverExtra(m *waE2E.Message) string {
+	m = recoverUnwrapMessage(m)
+	if m == nil {
+		return ""
+	}
+	if l := m.GetLocationMessage(); l != nil {
+		return recoverExtraJSON(map[string]any{
+			"lat":     l.GetDegreesLatitude(),
+			"lng":     l.GetDegreesLongitude(),
+			"name":    l.GetName(),
+			"address": l.GetAddress(),
+			"url":     l.GetURL(),
+			"live":    false,
+			"comment": l.GetComment(),
+		})
+	}
+	if l := m.GetLiveLocationMessage(); l != nil {
+		return recoverExtraJSON(map[string]any{
+			"lat":      l.GetDegreesLatitude(),
+			"lng":      l.GetDegreesLongitude(),
+			"caption":  l.GetCaption(),
+			"live":     true,
+			"sequence": l.GetSequenceNumber(),
+		})
+	}
+	if c := m.GetContactMessage(); c != nil {
+		return recoverExtraJSON(map[string]any{
+			"displayName": c.GetDisplayName(),
+			"vcard":       c.GetVcard(),
+		})
+	}
+	if cs := m.GetContactsArrayMessage(); cs != nil {
+		contacts := make([]map[string]any, 0, len(cs.GetContacts()))
+		for _, c := range cs.GetContacts() {
+			contacts = append(contacts, map[string]any{
+				"displayName": c.GetDisplayName(),
+				"vcard":       c.GetVcard(),
+			})
+		}
+		return recoverExtraJSON(map[string]any{
+			"displayName": cs.GetDisplayName(),
+			"contacts":    contacts,
+		})
+	}
+	if r := m.GetReactionMessage(); r != nil {
+		return recoverExtraJSON(map[string]any{
+			"emoji":           r.GetText(),
+			"targetMessageId": r.GetKey().GetID(),
+		})
+	}
+	return ""
+}
+
+func recoverExtraJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // recoverEditedTextAndKind 从 MESSAGE_EDIT 的新内容里取文本与类型。
@@ -433,6 +603,25 @@ func recoverEditedTextAndKind(m *waE2E.Message) (string, string) {
 	}
 	if a := m.GetAudioMessage(); a != nil {
 		return "", "audio"
+	}
+	if l := m.GetLocationMessage(); l != nil {
+		text := l.GetName()
+		if text == "" {
+			text = l.GetAddress()
+		}
+		return text, "location"
+	}
+	if l := m.GetLiveLocationMessage(); l != nil {
+		return l.GetCaption(), "location"
+	}
+	if c := m.GetContactMessage(); c != nil {
+		return c.GetDisplayName(), "contact"
+	}
+	if cs := m.GetContactsArrayMessage(); cs != nil {
+		return cs.GetDisplayName(), "contact"
+	}
+	if r := m.GetReactionMessage(); r != nil {
+		return r.GetText(), "reaction"
 	}
 	return "", "unknown"
 }
@@ -506,44 +695,56 @@ func recoverChatName(ctx context.Context, evt *events.Message) string {
 // ---------------------------------------------------------------------------
 
 type recoverJob struct {
-	messageID    string
-	ackID        string
-	chatID       string
-	chatName     string
-	senderJid    string
-	eventType    string
-	kind         string
-	text         string
-	mime         string
-	fileName     string
-	size         uint64
-	seconds      uint32
-	postedAt     int64
-	eventAt      int64
-	objectKey    string
-	media        whatsmeow.DownloadableMessage
-	mediaSkipped bool
+	messageID string
+	ackID     string
+	chatID    string
+	chatName  string
+	senderJid string
+	eventType string
+	kind      string
+	text      string
+	mime      string
+	fileName  string
+	size      uint64
+	seconds   uint32
+	postedAt  int64
+	eventAt   int64
+	extra     string
+	objectKey string
+	// Unseen 独立 sink：对象键与 Recover 分开（whatsapp/unseen/ vs recover/），
+	// 删任一缓存不会带走另一边的媒体。
+	unseenObjectKey    string
+	forRecover         bool
+	forUnseen          bool
+	media              whatsmeow.DownloadableMessage
+	mediaSkipped       bool
+	unseenMediaSkipped bool
 }
 
-func (j *recoverJob) payload(objectKey string) map[string]any {
+func (j *recoverJob) payload() map[string]any {
 	return map[string]any{
-		"ackId":        j.ackID,
-		"messageId":    j.messageID,
-		"chatId":       j.chatID,
-		"chatName":     j.chatName,
-		"senderJid":    j.senderJid,
-		"eventType":    j.eventType,
-		"kind":         j.kind,
-		"text":         j.text,
-		"originalText": "",
-		"objectKey":    objectKey,
-		"mime":         j.mime,
-		"size":         j.size,
-		"seconds":      j.seconds,
-		"fileName":     j.fileName,
-		"mediaSkipped": j.mediaSkipped,
-		"postedAt":     j.postedAt,
-		"eventAt":      j.eventAt,
+		"ackId":              j.ackID,
+		"messageId":          j.messageID,
+		"chatId":             j.chatID,
+		"chatName":           j.chatName,
+		"senderJid":          j.senderJid,
+		"eventType":          j.eventType,
+		"kind":               j.kind,
+		"text":               j.text,
+		"originalText":       "",
+		"extra":              j.extra,
+		"objectKey":          j.objectKey,
+		"unseenObjectKey":    j.unseenObjectKey,
+		"mime":               j.mime,
+		"size":               j.size,
+		"seconds":            j.seconds,
+		"fileName":           j.fileName,
+		"mediaSkipped":       j.mediaSkipped,
+		"unseenMediaSkipped": j.unseenMediaSkipped,
+		"recover":            j.forRecover,
+		"unseen":             j.forUnseen,
+		"postedAt":           j.postedAt,
+		"eventAt":            j.eventAt,
 	}
 }
 
@@ -581,13 +782,14 @@ func processRecoverJob(job *recoverJob) {
 	}()
 
 	if job.media == nil {
-		publishRecover(job.payload(""))
+		publishRecover(job.payload())
 		return
 	}
 	if !recoverWaitForDisk(job.messageID) {
 		log.Errorf("recover %s: disk still below watermark after %s, metadata only", job.messageID, statusDiskPauseLimit)
 		job.mediaSkipped = true
-		publishRecover(job.payload(""))
+		job.unseenMediaSkipped = true
+		publishRecover(job.payload())
 		return
 	}
 	// 水位只保证「开始下载时还有 200MB+」，挡不住单条大文件把剩余空间吃掉。
@@ -596,7 +798,8 @@ func processRecoverJob(job *recoverJob) {
 		log.Warnf("recover %s: media %d bytes exceeds half of free disk (%d), metadata only",
 			job.messageID, job.size, free)
 		job.mediaSkipped = true
-		publishRecover(job.payload(""))
+		job.unseenMediaSkipped = true
+		publishRecover(job.payload())
 		return
 	}
 
@@ -607,24 +810,43 @@ func processRecoverJob(job *recoverJob) {
 		// 媒体拿不到不影响「这是一次撤回/编辑/view-once」的事实：仍上报元数据
 		log.Errorf("recover %s: download failed: %v", job.messageID, err)
 		job.mediaSkipped = true
-		publishRecover(job.payload(""))
+		job.unseenMediaSkipped = true
+		publishRecover(job.payload())
 		return
 	}
 	defer os.Remove(tmpPath)
 
-	if err := uploadFileToS3(presignRecoverUploadPath, job.objectKey, tmpPath, job.mime, recoverUploadTimeout); err != nil {
-		// 媒体已落盘、只是没传上去（多为 Java 掉线）→ 暂存，重连后补传并上报
-		if saveErr := savePendingRecover(job, tmpPath); saveErr != nil {
-			log.Errorf("recover %s: upload failed (%v) and pending save failed: %v", job.messageID, err, saveErr)
-			job.mediaSkipped = true
-			publishRecover(job.payload(""))
-			return
+	// Recover sink：媒体已落盘、只是没传上去（多为 Java 掉线）→ 暂存，重连后补传并上报。
+	// 但若同一事件还要喂 Unseen，**不能**把整个事件挂起（会让 Unseen 也被拖延）：
+	// 这时只把 Recover 标成 metadata-only，继续走 Unseen 上传并发布。
+	if job.forRecover && job.objectKey != "" {
+		if err := uploadFileToS3(presignRecoverUploadPath, job.objectKey, tmpPath, job.mime, recoverUploadTimeout); err != nil {
+			if job.forUnseen {
+				log.Warnf("recover %s: recover upload failed (%v), keep event for unseen only", job.messageID, err)
+				job.mediaSkipped = true
+				job.objectKey = ""
+			} else if saveErr := savePendingRecover(job, tmpPath); saveErr != nil {
+				log.Errorf("recover %s: upload failed (%v) and pending save failed: %v", job.messageID, err, saveErr)
+				job.mediaSkipped = true
+				publishRecover(job.payload())
+				return
+			} else {
+				log.Warnf("recover %s: upload failed (%v), buffered to pending-upload for retry", job.messageID, err)
+				return
+			}
 		}
-		log.Warnf("recover %s: upload failed (%v), buffered to pending-upload for retry", job.messageID, err)
-		return
 	}
 
-	publishRecover(job.payload(job.objectKey))
+	// Unseen sink：独立对象键/前缀；失败只降级为 metadata-only（不拖累 Recover）。
+	if job.forUnseen && job.unseenObjectKey != "" {
+		if err := uploadFileToS3(presignUnseenUploadPath, job.unseenObjectKey, tmpPath, job.mime, recoverUploadTimeout); err != nil {
+			log.Warnf("recover %s: unseen upload failed (%v), metadata only", job.messageID, err)
+			job.unseenMediaSkipped = true
+			job.unseenObjectKey = ""
+		}
+	}
+
+	publishRecover(job.payload())
 }
 
 // mediaFitsDisk 判断单个待下载媒体是否能安全落盘：不得占用一半以上剩余空间。
@@ -657,7 +879,10 @@ func recoverWaitForDisk(messageID string) bool {
 // 对象键 / ackId
 // ---------------------------------------------------------------------------
 
-const presignRecoverUploadPath = "/inner/presignRecoverUpload"
+const (
+	presignRecoverUploadPath = "/inner/presignRecoverUpload"
+	presignUnseenUploadPath  = "/inner/presignUnseenUpload"
+)
 
 // recoverObjectKey 必须与 Java 侧 RecoverController 的前缀校验一致（"recover/"）。
 func recoverObjectKey(messageID, mime, fileName string) string {
@@ -666,6 +891,16 @@ func recoverObjectKey(messageID, mime, fileName string) string {
 		owner = cli.Store.GetJID().String()
 	}
 	return "recover/" + sanitizeFileName(owner) + "/" + sanitizeFileName(messageID) + recoverExt(mime, fileName)
+}
+
+// unseenObjectKey 必须与 Java 侧 UnseenController 的 "whatsapp/unseen/" 前缀校验一致。
+// 与 Recover 的 recover/ 前缀分开，删任一缓存不会带走另一边的媒体。
+func unseenObjectKey(messageID, mime, fileName string) string {
+	owner := "unknown"
+	if cli != nil && cli.Store != nil {
+		owner = cli.Store.GetJID().String()
+	}
+	return "whatsapp/unseen/" + sanitizeFileName(owner) + "/" + sanitizeFileName(messageID) + recoverExt(mime, fileName)
 }
 
 func recoverExt(mime, fileName string) string {
