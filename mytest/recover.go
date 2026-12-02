@@ -837,12 +837,34 @@ func processRecoverJob(job *recoverJob) {
 		}
 	}
 
-	// Unseen sink：独立对象键/前缀；失败只降级为 metadata-only（不拖累 Recover）。
+	// Unseen sink：独立对象键/前缀，上传失败时与 Recover 同口径走 pending-upload。
+	// · 只有 Unseen：暂存并**挂起事件**，重连补传后作为首次事件发布（编辑历史/媒体完整）；
+	// · Recover + Unseen：不能拖住 Recover，先发布元数据版，同时暂存 Unseen 媒体；
+	//   补传回来的事件命中 Server 的「媒体补写」分支（只补 media_object_key，不重复推送）。
 	if job.forUnseen && job.unseenObjectKey != "" {
 		if err := uploadFileToS3(presignUnseenUploadPath, job.unseenObjectKey, tmpPath, job.mime, recoverUploadTimeout); err != nil {
-			log.Warnf("recover %s: unseen upload failed (%v), metadata only", job.messageID, err)
-			job.unseenMediaSkipped = true
-			job.unseenObjectKey = ""
+			if !job.forRecover {
+				if saveErr := savePendingUnseen(job, tmpPath); saveErr != nil {
+					log.Errorf("recover %s: unseen upload failed (%v) and pending save failed: %v",
+						job.messageID, err, saveErr)
+					job.unseenMediaSkipped = true
+					job.unseenObjectKey = ""
+				} else {
+					log.Warnf("recover %s: unseen upload failed (%v), buffered to pending-upload for retry",
+						job.messageID, err)
+					return
+				}
+			} else {
+				if saveErr := savePendingUnseen(job, tmpPath); saveErr != nil {
+					log.Errorf("recover %s: unseen upload failed (%v) and pending save failed: %v",
+						job.messageID, err, saveErr)
+				} else {
+					log.Warnf("recover %s: unseen upload failed (%v), staged for retry; publish metadata now",
+						job.messageID, err)
+				}
+				job.unseenMediaSkipped = true
+				job.unseenObjectKey = ""
+			}
 		}
 	}
 
@@ -1057,6 +1079,31 @@ func recoverOutboxPath(ackID string) string {
 // ---------------------------------------------------------------------------
 // 暂存重传（复用 pending-upload）
 // ---------------------------------------------------------------------------
+
+// savePendingUnseen 暂存 Unseen 媒体（与 Recover 同一套 pending 目录/上限/重传触发，
+// 但 Source=unseen，补发时只带 unseen=true，不写 recover_message）。
+func savePendingUnseen(job *recoverJob, srcPath string) error {
+	return savePendingUploadWithMeta(pendingUploadMeta{
+		Source:             pendingSourceUnseen,
+		ObserverId:         job.chatID,
+		PushName:           job.chatName,
+		FileName:           job.messageID, // 复用字段：消息 ID
+		FileLength:         job.size,
+		Seconds:            job.seconds,
+		MiniType:           job.mime,
+		ObjectKey:          job.unseenObjectKey,
+		PostedAt:           job.postedAt,
+		UnseenAckID:        job.ackID,
+		UnseenEventType:    job.eventType,
+		UnseenKind:         job.kind,
+		UnseenText:         job.text,
+		UnseenSenderJid:    job.senderJid,
+		UnseenExtra:        job.extra,
+		UnseenFileName:     job.fileName,
+		UnseenEventAt:      job.eventAt,
+		UnseenMediaSkipped: job.unseenMediaSkipped,
+	}, srcPath)
+}
 
 func savePendingRecover(job *recoverJob, srcPath string) error {
 	return savePendingUploadWithMeta(pendingUploadMeta{

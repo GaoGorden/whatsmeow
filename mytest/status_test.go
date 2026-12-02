@@ -1,7 +1,6 @@
 package main
 
 import (
-	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -209,13 +208,11 @@ func TestStatusOutboxLifecycle(t *testing.T) {
 	}
 
 	// 装上「Java 客户端」后应重放，并记下重放时刻（用于抑制 60s 周期内的重复重发）
-	c1, c2 := net.Pipe()
-	defer c2.Close()
+	// net.Pipe 是无缓冲同步管道：不读对端的话，replayStatusOutbox → Notify 的写会永久阻塞。
+	// newDrainedPipe 会在对端起 drain goroutine（见 presence_cache_test.go）。
+	c1, _ := newDrainedPipe(t)
 	setProtoConn(c1)
-	defer func() {
-		clearProtoConn()
-		_ = c1.Close()
-	}()
+	defer clearProtoConn()
 	replayStatusOutbox()
 	if !statusReplayMarked("S2") {
 		t.Fatal("expected S2 to be replayed once a Java client is attached")

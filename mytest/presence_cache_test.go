@@ -2,8 +2,12 @@ package main
 
 import (
 	"bufio"
+	"fmt"
+	"io"
 	"net"
 	"os"
+	"runtime/pprof"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -11,10 +15,48 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
+// defaultTestWatchdog 是整套测试的硬上限：任何测试/goroutine 卡死时，
+// 90 秒后打印全部 goroutine 栈并退出，而不是让 go test 默认的 10 分钟超时白等。
+// 当前全量测试约 2.5 秒；确有慢测试时用 WA_GO_TEST_WATCHDOG_SECONDS 放宽。
+const defaultTestWatchdog = 90 * time.Second
+
 // TestMain 初始化包级 log（Notify 溢出路径会 log.Errorf；main() 不执行所以 log 默认 nil）。
 func TestMain(m *testing.M) {
 	log = waLog.Stdout("test", "INFO", true)
-	os.Exit(m.Run())
+
+	watchdog := defaultTestWatchdog
+	if raw := os.Getenv("WA_GO_TEST_WATCHDOG_SECONDS"); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil && sec > 0 {
+			watchdog = time.Duration(sec) * time.Second
+		}
+	}
+	timer := time.AfterFunc(watchdog, func() {
+		fmt.Fprintf(os.Stderr,
+			"\n[go-test watchdog] suite exceeded %s; dumping goroutine stacks...\n", watchdog)
+		if p := pprof.Lookup("goroutine"); p != nil {
+			_ = p.WriteTo(os.Stderr, 2)
+		}
+		os.Exit(2)
+	})
+	code := m.Run()
+	timer.Stop()
+	os.Exit(code)
+}
+
+// newDrainedPipe 创建一对 net.Pipe，并在对端启动 drain goroutine。
+//
+// net.Pipe 是同步无缓冲管道：只要有一端写、另一端没人读，Write 就会永久阻塞。
+// 测试里凡是把一端交给 ProtoOutput / PresenceCache.Notify 的，都必须用这个 helper，
+// 否则整个 go test 会卡到 watchdog/超时才报错（2026-12 实测卡了 10 分钟）。
+func newDrainedPipe(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	writer, reader := net.Pipe()
+	t.Cleanup(func() {
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+	go func() { _, _ = io.Copy(io.Discard, reader) }()
+	return writer, reader
 }
 
 // setupCapturedClient 切换到 socket backend 并安装一个可捕获输出的「Java 客户端」。

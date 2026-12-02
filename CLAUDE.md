@@ -33,7 +33,7 @@
 | `recover.go` | **消息恢复（Recover）采集主体**（2026-11-05 新增）：`handleRecoverMessage` 先分流 `RawMessage` 的 `REVOKE` / `MESSAGE_EDIT`（**必须在通用 `receivedMessage` 之前 return**，否则编辑会被规范化成「原消息 ID + 新内容」覆盖原文），再对普通/视图一次消息按 `recoverClassify` 入队。**全部一对一单聊**采集（群聊 / `status@broadcast` / newsletter / bot 会话跳过；自己发的不采）。worker=1、队列 256、LRU 去重、`recover-outbox/{ackId}.json` + `recoverack`。ackId = `messageId\|eventType\|eventAt`（同一消息可能有 edit/revoke 多个事件，不能按 messageId ack）。媒体不设上限，只受磁盘水位约束。单测 `recover_test.go` |
 | `diskfree_linux.go` / `diskfree_other.go` | `statusFreeDiskBytes(path)` 平台分叉（`syscall.Statfs`）。**非 Linux 返回 `ok=false`** → 磁盘水位保护只在生产生效，本地 Windows 联调不会被暂停逻辑卡住（对照 `proc_mem_linux.go` / `proc_mem_other.go`） |
 | `status_test.go` | Status 单测 9 个（过滤链早退、去重集淘汰、outbox 生命周期/裁剪、payload 字段表）。`statusMaxFileBytes` / `statusOutboxMax` 写成 `var` 就是为了单测能调小 |
-| `pending_upload.go` | **View-once 完整恢复**：上传失败（如 Java 掉线致预签名失败）时媒体暂存 `pending-upload/`，attach/周期触发重传 + 补通知，上限 **100 条 + 2GiB**（双上限，任一超标触发裁剪）。🔴 **2026-11-10 起淘汰按优先级而非纯 mtime**：`recover 缓冲消息 < recover 永久事件 < status < view-once`（同级内仍按 mtime 丢最旧）——Recover 的媒体量远大于另外两个功能，只按时间淘汰会把正在等补传的 ViewOnce 挤掉（永久丢失）。元数据损坏的记录按最低优先级最先丢弃。**2026-09-22 流式改造**：下载走 `downloadToTemp`（`cli.DownloadToFile` 落临时文件）、上传走 `uploadFileToS3`、暂存走 `moveFile`（rename 优先），全链路内存 O(32KB) 与文件大小无关。详见 `doc/pending-upload流式改造实施记录.md`、`doc/Go进程内存优化与预签名上传方案.md`「完整恢复」。**同批新增 `Source` 判别字段**：`flushPendingUploads` 按 `meta.Source == "status"` 分流到 `flushPendingStatus`——Status 复用这套暂存目录，就同时复用了条数/字节双上限、rename 搬移与 attach/周期两条重传触发路径；`Source` 为空（含历史遗留记录）走原 view-once 路径。`flushPendingStatus` 用记录里**存下的 `ObjectKey`**（不重新推导，否则重传会落到与 DB 不同的键上）。**2026-11-05 新增 `Source=recover`**：`flushPendingRecover` 走同一套暂存/重传，成功后发 `recoverMessage` |
+| `pending_upload.go` | **View-once 完整恢复**：上传失败（如 Java 掉线致预签名失败）时媒体暂存 `pending-upload/`，attach/周期触发重传 + 补通知，上限 **100 条 + 2GiB**（双上限，任一超标触发裁剪）。🔴 **2026-11-10 起淘汰按优先级而非纯 mtime**：`recover 缓冲消息 < recover 永久事件 < unseen < status < view-once`（同级内仍按 mtime 丢最旧）——Recover 的媒体量远大于另外两个功能，只按时间淘汰会把正在等补传的 ViewOnce 挤掉（永久丢失）。元数据损坏的记录按最低优先级最先丢弃。**2026-09-22 流式改造**：下载走 `downloadToTemp`（`cli.DownloadToFile` 落临时文件）、上传走 `uploadFileToS3`、暂存走 `moveFile`（rename 优先），全链路内存 O(32KB) 与文件大小无关。详见 `doc/pending-upload流式改造实施记录.md`、`doc/Go进程内存优化与预签名上传方案.md`「完整恢复」。**同批新增 `Source` 判别字段**：`flushPendingUploads` 按 `meta.Source == "status"` 分流到 `flushPendingStatus`——Status 复用这套暂存目录，就同时复用了条数/字节双上限、rename 搬移与 attach/周期两条重传触发路径；`Source` 为空（含历史遗留记录）走原 view-once 路径。`flushPendingStatus` 用记录里**存下的 `ObjectKey`**（不重新推导，否则重传会落到与 DB 不同的键上）。**2026-11-05 新增 `Source=recover`**：`flushPendingRecover` 走同一套暂存/重传，成功后发 `recoverMessage`；**2026-12 新增 `Source=unseen`**：`flushPendingUnseen` 补发 `recoverMessage`（`recover=false, unseen=true`） |
 | `main_new.go` | 原始上游示例代码（函数名改为 `maingg()`，不执行） |
 | `go.mod` | 独立 Go module，通过 `replace` 指向本地 whatsmeow 库 |
 | `amazon.yaml` | ⚠️ **已废弃**：原 S3 凭证嵌入文件，方案B 后 Go 不再嵌入/引用（可删除，密钥改由 Server 侧 S3Config 统一持有） |
@@ -334,9 +334,12 @@ outbox 的三个触发点：① 写入在 `publishStatus` 里**先落盘再 Noti
   `recover` / `unseen` 两个布尔标记（可同时 true）。
 - 对象键分开：Recover `recover/{owner}/{messageId}{ext}`；Unseen `whatsapp/unseen/{owner}/{messageId}{ext}`。
   同一消息两边都开时**下载一次、上传两份**，删任一缓存不会带走另一边的媒体。
-- 上传失败：Recover-only 仍走既有 `pending-upload`（Source=recover）；**Unseen 当前降级为
-  metadata-only（`unseenMediaSkipped=true`）**，不复用 Recover 的 pending 目录，避免两个 sink
-  互相拖累。后续如需可靠重传再单独加 Unseen pending。
+- 上传失败（2026-12 更新）：Recover 走既有 `pending-upload`（Source=recover）；Unseen
+  **也接入了同一套暂存目录**（Source=unseen，优级 `recover 永久 > unseen > status > view-once`），
+  重连后补传并重发同一 `eventAt`。Unseen-only 时事件**挂起**到补传成功再发布；
+  Recover+Unseen 同时开启时先发布元数据版、同时暂存 Unseen 媒体，避免拖住 Recover；
+  Server 对重投的 normal/edit 走 `updateMediaIfMissing` 只补媒体，view-once 由 upsert 补。
+  数据仍只落 `unseen_message`，只是本地暂存目录共用。
 - 事件复用 `recoverMessage` + `recover-outbox/`；`ackId` 不变，一条事件一次 ack。
 - 心跳新增 `unseen_enabled` / `unseen_contacts`。
 - **新类型（Phase 3b）**：`recoverClassify` 已支持 location（含 live）/ contact(vCard) /
@@ -610,3 +613,9 @@ git commit -m "sync: merge upstream changes"
     `DiskCleanupScheduler` 定时清理（`history-*.json` 保留 24h）。`mytest2` 的实验分支未同步。
     详见 `doc/子服务器lshome磁盘清理与日志瘦身实施记录.md`
 12. ~~**`amazon.yaml` 包含 S3 密钥**~~：方案B 后 Go 不再嵌入/使用，S3 密钥集中在 Server 侧；旧密钥若曾随二进制/仓库分发建议在 AWS 轮换一次
+13. **单测卡死保护（2026-12）**：`mytest` 的 `TestMain` 有 **90 秒硬看门狗**——任何测试/goroutine
+    卡住，90s 后打印全部 goroutine 栈并退出，不再等 `go test` 默认的 10 分钟超时。
+    确有慢测试时用 `WA_GO_TEST_WATCHDOG_SECONDS` 放宽。
+    🔴 **`net.Pipe` 必须用 `newDrainedPipe(t)`**（`presence_cache_test.go`）：它是同步无缓冲管道，
+    一端写、另一端没人读会永久阻塞。2026-12 实测 `TestStatusOutboxLifecycle` 因此卡了 10 分钟，
+    全量测试从 2.5 秒变成超时失败。

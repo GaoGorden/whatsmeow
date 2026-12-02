@@ -39,11 +39,17 @@ const pendingSourceStatus = "status"
 // pendingSourceRecover 标记一条暂存记录来自「消息恢复」。
 const pendingSourceRecover = "recover"
 
+// Unseen 的待补传记录（2026-12）：与 Recover 一样在媒体上传失败时先落盘，
+// 重连后重传并补发 recoverMessage（unseen=true）。数据仍写入 unseen_message，
+// 与 Recover 的 pending 记录只共享本地暂存目录，不共享业务数据。
+const pendingSourceUnseen = "unseen"
+
 // pendingUploadMeta 是暂存媒体的元数据（pending-upload/{base}.json；{base}.bin 为原始媒体字节）。
 //
-// Source 之后的字段是 **Status 动态专用**：view-once 生成的记录没有这些字段，反序列化后为空，
-// flushPendingUploads 据此走各自的补通知分支。两套语义共存是刻意的——复用同一份暂存目录，
-// 就同时复用了条数/字节双上限、rename 搬移、attach 与周期两条触发路径。
+// Source 之后的字段按来源分块（Status / Recover / Unseen 专用）：view-once 生成的记录
+// 没有这些字段，反序列化后为空，flushPendingUploads 据此走各自的补通知分支。
+// 多套语义共存是刻意的——复用同一份暂存目录，就同时复用了条数/字节双上限、
+// rename 搬移、attach 与周期两条触发路径。
 type pendingUploadMeta struct {
 	ObserverId string `json:"observerId"`
 	PushName   string `json:"pushName"`
@@ -72,6 +78,20 @@ type pendingUploadMeta struct {
 	RecoverFileName     string `json:"recoverFileName,omitempty"`
 	RecoverEventAt      int64  `json:"recoverEventAt,omitempty"`
 	RecoverMediaSkipped bool   `json:"recoverMediaSkipped,omitempty"`
+
+	// ---- Unseen 专用（Source == "unseen"）----
+	// 复用 ObserverId(chatId) / PushName(chatName) / FileName(messageId) /
+	// ObjectKey(unseen 对象键) / MiniType / FileLength / Seconds / PostedAt。
+	// 事件字段单独存，避免与 Recover 的 Recover* 字段混淆。
+	UnseenAckID        string `json:"unseenAckId,omitempty"`
+	UnseenEventType    string `json:"unseenEventType,omitempty"`
+	UnseenKind         string `json:"unseenKind,omitempty"`
+	UnseenText         string `json:"unseenText,omitempty"`
+	UnseenSenderJid    string `json:"unseenSenderJid,omitempty"`
+	UnseenExtra        string `json:"unseenExtra,omitempty"`
+	UnseenFileName     string `json:"unseenFileName,omitempty"`
+	UnseenEventAt      int64  `json:"unseenEventAt,omitempty"`
+	UnseenMediaSkipped bool   `json:"unseenMediaSkipped,omitempty"`
 }
 
 // savePendingUpload 将上传失败（如 Java 掉线导致预签名申请失败）的 view-once 媒体暂存到本地。
@@ -173,8 +193,9 @@ func sanitizeFileName(name string) string {
 const (
 	pendingPriRecoverBuffer    = 0 // Recover 普通缓冲消息的媒体（列表不可见，价值最低）
 	pendingPriRecoverPermanent = 1 // Recover 的撤回/编辑/view-once 媒体
-	pendingPriStatus           = 2 // Status 动态
-	pendingPriViewOnce         = 3 // 最后才牺牲
+	pendingPriUnseen           = 2 // Unseen 的付费联系人媒体
+	pendingPriStatus           = 3 // Status 动态
+	pendingPriViewOnce         = 4 // 最后才牺牲
 )
 
 // pendingPriority 读取暂存元数据判定淘汰优先级。
@@ -194,6 +215,8 @@ func pendingPriority(jsonPath string) int {
 			return pendingPriRecoverBuffer
 		}
 		return pendingPriRecoverPermanent
+	case pendingSourceUnseen:
+		return pendingPriUnseen
 	case pendingSourceStatus:
 		return pendingPriStatus
 	case "":
@@ -208,7 +231,7 @@ func pendingPriority(jsonPath string) int {
 //
 // 淘汰顺序：先牺牲价值最低的媒体，同级内再按 mtime 丢最旧 ——
 //
-//	recover 缓冲消息 < recover 永久事件 < status < view-once
+//	recover 缓冲消息 < recover 永久事件 < unseen < status < view-once
 //
 // 两条上限都要满足才停止淘汰。被丢弃的媒体无法恢复，故记 ERROR（含各档淘汰数）。
 func prunePendingUploads() {
@@ -233,7 +256,7 @@ func prunePendingUploads() {
 	kept := len(entries)
 	bytes := total
 	pruned, prunedBytes := 0, int64(0)
-	prunedByPri := [4]int{}
+	prunedByPri := [5]int{}
 	for _, e := range entries {
 		if kept <= pendingUploadMax && bytes <= pendingUploadMaxBytes {
 			break
@@ -249,8 +272,8 @@ func prunePendingUploads() {
 		}
 	}
 	if pruned > 0 {
-		log.Errorf("pending-upload pruned %d item(s) (%d bytes) by priority (recover-buffer=%d, recover-permanent=%d, status=%d, view-once=%d); now %d items / %d bytes (caps: %d items, %d bytes)",
-			pruned, prunedBytes, prunedByPri[0], prunedByPri[1], prunedByPri[2], prunedByPri[3],
+		log.Errorf("pending-upload pruned %d item(s) (%d bytes) by priority (recover-buffer=%d, recover-permanent=%d, unseen=%d, status=%d, view-once=%d); now %d items / %d bytes (caps: %d items, %d bytes)",
+			pruned, prunedBytes, prunedByPri[0], prunedByPri[1], prunedByPri[2], prunedByPri[3], prunedByPri[4],
 			kept, bytes, pendingUploadMax, pendingUploadMaxBytes)
 	}
 }
@@ -258,8 +281,9 @@ func prunePendingUploads() {
 // flushPendingUploads 重传所有暂存的媒体：上传成功 → 通知 Java → 删除本地；
 // 失败保留，待下次（attach 或周期）重试。调用方需保证 Java 客户端在线（预签名依赖 Server）。
 //
-// 同时处理两类记录：view-once（Source 为空）与 Status 动态（Source == "status"）。
-// 两者的差别只在「对象键怎么算」和「补哪条 proto 通知」，上传/裁剪/触发路径完全共用。
+// 处理四类记录：view-once（Source 为空）、Status（Source == "status"）、
+// Recover（Source == "recover"）与 Unseen（Source == "unseen"）。
+// 差别只在「对象键怎么算」和「补哪条 proto 通知」，上传/裁剪/触发路径完全共用。
 func flushPendingUploads() {
 	uploadFlushMu.Lock()
 	defer uploadFlushMu.Unlock()
@@ -284,6 +308,10 @@ func flushPendingUploads() {
 		}
 		if meta.Source == pendingSourceRecover {
 			flushPendingRecover(meta, p)
+			continue
+		}
+		if meta.Source == pendingSourceUnseen {
+			flushPendingUnseen(meta, p)
 			continue
 		}
 		// 流式上传：不再把整份媒体读进堆（100MB 视频 = 一次性 100MB+ 峰值分配）
@@ -354,6 +382,60 @@ func flushPendingRecover(meta pendingUploadMeta, p pendingPair) {
 	_ = os.Remove(p.json)
 	_ = os.Remove(p.bin)
 	log.Infof("recover pending %s replayed to Java (objectKey %s)", p.base, meta.ObjectKey)
+}
+
+// flushPendingUnseen 重传一条暂存的 Unseen 媒体。
+// 与 Recover 同思路：对象键取记录里存下的 ObjectKey（首次上传失败前已算好），
+// 重传成功后补发 recoverMessage（recover=false / unseen=true），由 Server 写 unseen_message。
+func flushPendingUnseen(meta pendingUploadMeta, p pendingPair) {
+	if meta.ObjectKey == "" {
+		log.Errorf("unseen pending %s has empty objectKey, dropping", p.base)
+		_ = os.Remove(p.json)
+		_ = os.Remove(p.bin)
+		return
+	}
+	if err := uploadFileToS3(presignUnseenUploadPath, meta.ObjectKey, p.bin, meta.MiniType, recoverUploadTimeout); err != nil {
+		log.Warnf("unseen pending %s retry upload failed (%v), keep for next retry", p.base, err)
+		return
+	}
+	publishRecover(unseenPayloadFromPending(meta, meta.ObjectKey))
+	_ = os.Remove(p.json)
+	_ = os.Remove(p.bin)
+	log.Infof("unseen pending %s replayed to Java (objectKey %s)", p.base, meta.ObjectKey)
+}
+
+// unseenPayloadFromPending 用暂存元数据重建 Unseen 事件载荷（重传成功后调用）。
+// 与 recoverPayloadFromPending 字段相同，但 recover=false / unseen=true，且对象键写在
+// unseenObjectKey（Server 按该字段写 unseen_message）。
+func unseenPayloadFromPending(meta pendingUploadMeta, objectKey string) map[string]any {
+	ackID := meta.UnseenAckID
+	if ackID == "" {
+		ackID = recoverAckID(meta.FileName, meta.UnseenEventType, meta.UnseenEventAt)
+	}
+	return map[string]any{
+		"ackId":              ackID,
+		"messageId":          meta.FileName,
+		"chatId":             meta.ObserverId,
+		"chatName":           meta.PushName,
+		"senderJid":          meta.UnseenSenderJid,
+		"eventType":          meta.UnseenEventType,
+		"kind":               meta.UnseenKind,
+		"text":               meta.UnseenText,
+		"originalText":       "",
+		"extra":              meta.UnseenExtra,
+		"objectKey":          "",
+		"unseenObjectKey":    objectKey,
+		"mime":               meta.MiniType,
+		"size":               meta.FileLength,
+		"seconds":            meta.Seconds,
+		"fileName":           meta.UnseenFileName,
+		"mediaSkipped":       false,
+		"unseenMediaSkipped": false,
+		"recover":            false,
+		"unseen":             true,
+		"postedAt":           meta.PostedAt,
+		"eventAt":            meta.UnseenEventAt,
+	}
 }
 
 // recoverPayloadFromPending 用暂存元数据重建 recoverMessage 载荷（重传成功后调用）。
