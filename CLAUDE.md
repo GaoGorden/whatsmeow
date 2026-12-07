@@ -313,6 +313,9 @@ outbox 的三个触发点：① 写入在 `publishStatus` 里**先落盘再 Noti
   `FileName`(messageId) / `ObjectKey` / `MiniType` / `FileLength` / `Seconds` / `PostedAt`，
   另加 `RecoverAckID/EventType/Kind/Text/FileName/EventAt`。
 - 心跳追加 `recover_enabled` / `recover_pending` / `recover_dropped` / `recover_queue`。
+- 🔴 **Lottie 贴纸原样上传，不在 Go 端替换**（2026-12）：`application/was` / `IsLottie=true`
+  的贴纸正文是 gzip 的 Lottie JSON，对象键 `...{ext=was/bin}`，由 **App 侧 Lottie 渲染**。
+  **不要改成上传 `pngThumbnail`**：会丢动画，且已入库的 `.was` 无法回溯（详情页仍空白）。
 - 🔴 **bot 会话（Meta AI 等）整类不采集**（2026-11-25 线上）：`recoverIsBotChat` 在入口
   按 `Sender` / `Chat` 的 `IsBot()` 排除（返回 false，通用 `receivedMessage` 照旧跑）。
   这类会话用「反复编辑同一条消息」流式输出，每个 chunk 都是一次 edit 事件；原先采进来
