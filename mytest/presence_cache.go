@@ -12,10 +12,11 @@ const presenceTimeLayout = "2006/01/02 15:04:05"
 // presenceEvent 是一条 online/offline 通知的缓存条目。
 // ts 记录事件发生时刻（与 lastSeen 同格式）；重放时 online 事件用 ts 精确还原历史时间。
 type presenceEvent struct {
-	state    string // "online" | "offline"
-	jid      string // 已解析为手机号的 JID（searchPhoneNum 输出）
-	lastSeen string // "2006/01/02 15:04:05" 或 ""（联系人隐藏 Last Seen）
-	ts       string // 事件发生时刻，同上格式
+	state          string // "online" | "offline"
+	jid            string // 已解析为手机号的 JID（searchPhoneNum 输出）
+	lastSeen       string // "2006/01/02 15:04:05" 或 ""（联系人隐藏 Last Seen）
+	lastSeenHidden bool   // true = WhatsApp 明确回 last="deny"（对方隐藏了最后上线时间/在线状态）
+	ts             string // 事件发生时刻，同上格式
 }
 
 // notifyEvent 是一条 Java 掉线期间需要重放的运行时通知（如 viewOnceFile），携带完整 proto 载荷。
@@ -190,6 +191,9 @@ func emitPresence(pe *presenceEvent) {
 	if pe.lastSeen != "" {
 		data["lastSeen"] = pe.lastSeen
 	}
+	if pe.lastSeenHidden {
+		data["lastSeenHidden"] = true
+	}
 	ProtoOutput(MsgPresence, data)
 }
 
@@ -207,6 +211,9 @@ func (pc *PresenceCache) Snapshot() map[string]map[string]any {
 		}
 		if ev.lastSeen != "" {
 			item["lastSeen"] = ev.lastSeen
+		}
+		if ev.lastSeenHidden {
+			item["lastSeenHidden"] = true
 		}
 		if t, ok := pc.lastArrival[jid]; ok {
 			item["lastArrivalMs"] = t.UnixMilli()

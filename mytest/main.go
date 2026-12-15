@@ -1130,7 +1130,10 @@ func handleCmd(cmd string, args []string) {
 		jid, _ := types.ParseJID(args[0])
 		fmt.Println(cli.SendChatPresence(ctx, jid, types.ChatPresence(args[1]), types.ChatPresenceMedia(args[2])))
 	case "privacysettings":
-		resp, err := cli.TryFetchPrivacySettings(ctx, false)
+		// 可选参数 fresh：忽略进程内隐私缓存，直接向 WhatsApp 重新拉取。
+		// 不带参数保持旧行为（读缓存），向后兼容 debug privacysettings 的既有调用方。
+		fresh := len(args) > 0 && (args[0] == "fresh" || args[0] == "true" || args[0] == "1")
+		resp, err := cli.TryFetchPrivacySettings(ctx, fresh)
 		if err != nil {
 			fmt.Println(err)
 		} else {
@@ -2153,9 +2156,10 @@ func handler(rawEvt interface{}) {
 		presenceEvents.Add(1)
 		lastPresenceMs.Store(time.Now().UnixMilli())
 		pe := &presenceEvent{
-			state: "online",
-			jid:   result,
-			ts:    time.Now().UTC().Format(presenceTimeLayout),
+			state:          "online",
+			jid:            result,
+			lastSeenHidden: evt.LastSeenHidden,
+			ts:             time.Now().UTC().Format(presenceTimeLayout),
 		}
 		if evt.Unavailable {
 			pe.state = "offline"

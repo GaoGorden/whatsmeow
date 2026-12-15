@@ -467,6 +467,9 @@ type Presence struct {
 	Unavailable bool
 	// The time when the user was last online. This may be the zero value if the user has hid their last seen time.
 	LastSeen time.Time
+	// True if the server explicitly denied last seen (last="deny"): the user hid
+	// their last seen / online status from us.
+	LastSeenHidden bool
 }
 
 // JoinedGroup is emitted when you join or are added to a group.

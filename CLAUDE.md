@@ -105,9 +105,10 @@ cli = whatsmeow.NewClient(device, log)
 **事件结构体**（`types/events/events.go`）：
 ```go
 type Presence struct {
-    From        types.JID   // 联系人 JID
-    Unavailable bool        // true = 离线
-    LastSeen    time.Time   // 最后在线时间，可能为零值（用户隐藏了 Last Seen）
+    From           types.JID   // 联系人 JID
+    Unavailable    bool        // true = 离线
+    LastSeen       time.Time   // 最后在线时间，可能为零值（用户隐藏了 Last Seen）
+    LastSeenHidden bool        // true = 服务器明确回 last="deny"（对方隐藏了最后上线时间/在线状态）
 }
 ```
 
@@ -133,8 +134,9 @@ if lastSeen != "" && lastSeen != "deny" {
 | My Contacts，监控者不在联系人列表 | `last="deny"` | 零值 | 缺省（空串） |
 | Nobody（`none`） | `last="deny"` | 零值 | 缺省（空串） |
 
-**输出方式**：presence 统一走 `PresenceCache.Handle` → proto（`##PROTO##{"type":"presence","state":"online"|"offline","jid":...,"lastSeen":...}`），
-经 `searchPhoneNum()` 解析 LID → 电话号码后填入 `jid`；`lastSeen` 用 UTC 墙钟格式化，零值时不下发该字段。
+**输出方式**：presence 统一走 `PresenceCache.Handle` → proto（`##PROTO##{"type":"presence","state":"online"|"offline","jid":...,"lastSeen":...,"lastSeenHidden":true}`），
+经 `searchPhoneNum()` 解析 LID → 电话号码后填入 `jid`；`lastSeen` 用 UTC 墙钟格式化，零值时不下发该字段；
+WhatsApp 回 `last="deny"` 时 `events.Presence.LastSeenHidden=true`，proto 下发 `"lastSeenHidden":true`（可选字段，老 Java 忽略）。
 （2026-09-23 核对：早期「stdout `offline: %!(EXTRA time.Time=...)` 格式串 bug + Java 将错就错解析」的做法已整体移除，
 Go 侧不再输出 `offline:`/`online:` 文本行，Java 侧对应解析亦已删除）
 
@@ -203,6 +205,7 @@ Java Server 通过 Unix socket 向 Go 进程发送命令（Windows 与 Linux 一
 | `enable-unseen <号码...>` | Unseen 独立开关 + 联系人集合（空格分隔，纯号码）；与 `enable-recover` **互不影响**。空集合 = 开启但暂不采集 |
 | `disable-unseen` | 关闭 Unseen 并清空集合；**不改** Recover 的开关/集合 |
 | `debug <cmd> [args...]` | 调试包装器：把任意子命令重定向 stdout 后执行（20s 超时），连同期间捕获的 proto 一并经 `debugResult` proto 回吐（output 截断至末 100KB）。**Server 实际下发**（Web 调试控制台链路）（2026-09-23 核对） |
+| `privacysettings [fresh]` | 经 `debug privacysettings` 使用：打印自身隐私设置（`LastSeen:<value>` 等）；可选 `fresh` 忽略进程内隐私缓存、直接向 WhatsApp 重新拉取（Server `/inner/selfLastSeenPrivacy` 在 App 校验隐私时传 `fresh=true`） |
 
 ### 6. Status（动态）采集
 

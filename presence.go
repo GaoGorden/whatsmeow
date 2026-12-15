@@ -47,7 +47,9 @@ func (cli *Client) handlePresence(ctx context.Context, node *waBinary.Node) {
 		cli.Log.Debugf("Unrecognized presence type '%s' in presence event from %s", presenceType, evt.From)
 	}
 	lastSeen := ag.OptionalString("last")
-	if lastSeen != "" && lastSeen != "deny" {
+	if lastSeen == "deny" {
+		evt.LastSeenHidden = true
+	} else if lastSeen != "" {
 		evt.LastSeen = ag.UnixTime("last")
 	}
 	if !ag.OK() {
