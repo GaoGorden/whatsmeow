@@ -16,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -53,6 +54,186 @@ var cli *whatsmeow.Client
 var log waLog.Logger
 
 var logLevel = "INFO"
+
+// 自身隐私设置变更去重（WhatsApp 一次修改会连发多条相同 account sync <privacy> 通知）。
+// 只在 lastSeen 值真的变化时上报一次。
+var selfPrivacyReportMu sync.Mutex
+var lastReportedSelfPrivacyLastSeen string
+var hasReportedSelfPrivacy bool
+
+func reportSelfPrivacyChange(lastSeen, online string, lastSeenChanged bool) {
+	selfPrivacyReportMu.Lock()
+	if hasReportedSelfPrivacy && lastReportedSelfPrivacyLastSeen == lastSeen {
+		selfPrivacyReportMu.Unlock()
+		return
+	}
+	lastReportedSelfPrivacyLastSeen = lastSeen
+	hasReportedSelfPrivacy = true
+	selfPrivacyReportMu.Unlock()
+	log.Infof("PrivacySettings changed: lastSeenChanged=%v lastSeen=%s online=%s",
+		lastSeenChanged, lastSeen, online)
+	// 走 PresenceCache：Java 恰好断线（Server 重启窗口）时缓冲，attach 后重放；
+	// 直接 ProtoOutput 会在断线窗口丢失该事件。
+	presenceCache.Notify(MsgSelfPrivacy, map[string]any{
+		"lastSeen":        lastSeen,
+		"online":          online,
+		"lastSeenChanged": lastSeenChanged,
+		"ts":              time.Now().UTC().Format(presenceTimeLayout),
+	})
+}
+
+// presenceRefreshReconnecting 保证同时只有一条 refreshpresence 重连循环，
+// 避免多个定时/App 请求叠加重试循环互相抢 Connect。
+var presenceRefreshReconnecting atomic.Bool
+
+// 重连成功/失败信号：
+//   - loginSuccessSeq 只在 handleConnectSuccess → OnLoginSuccess（已认证）后自增；
+//     Connect() 返回 nil 只代表 websocket + noise 握手成功，不代表已认证。
+//   - presenceReconnectFailSeq 由重连期间收到的 ConnectFailure/TemporaryBan/ClientOutdated/StreamError 自增，
+//     让等待循环立即感知失败（这些事件在 Disconnect 后 IsLoggedIn 仍为 true 时会被原逻辑忽略）。
+//   - presenceReconnectBanUntil 记录 TemporaryBan 的解封时间（unix 毫秒）。
+var loginSuccessSeq atomic.Int64
+var presenceReconnectFailSeq atomic.Int64
+var presenceReconnectBanUntil atomic.Int64
+
+const (
+	presenceReconnectAuthTimeout = 20 * time.Second
+	presenceReconnectMaxBackoff  = 5 * time.Minute
+)
+
+func presenceReconnectSessionAlive() bool {
+	return cli != nil && cli.Store != nil && !cli.Store.Deleted && cli.Store.ID != nil
+}
+
+func markPresenceReconnectFailure() {
+	if presenceRefreshReconnecting.Load() {
+		presenceReconnectFailSeq.Add(1)
+	}
+}
+
+func presenceBackoffJitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	// ±20% 抖动，避免成千上万个 daemon 在故障恢复时同一秒齐连
+	factor := 0.8 + rand.Float64()*0.4
+	return time.Duration(float64(d) * factor)
+}
+
+// sleepPresenceRetry 分段睡眠，期间会话失效（登出/删库）时尽快退出。
+func sleepPresenceRetry(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	deadline := time.Now().Add(d)
+	for {
+		left := time.Until(deadline)
+		if left <= 0 || !presenceReconnectSessionAlive() {
+			return
+		}
+		if left > 30*time.Second {
+			left = 30 * time.Second
+		}
+		time.Sleep(left)
+	}
+}
+
+// reconnectPresenceWithRetry 在 Disconnect 之后按带抖动的指数退避重连，直到认证成功或会话失效。
+// Disconnect() 是预期断开（client.go expectDisconnect），不会触发 whatsmeow 的 autoReconnect；
+// 原先只尝试一次 Connect()：失败后 Go 进程仍活着但 websocket 永久断开，Server 仍认为在线。
+func reconnectPresenceWithRetry() {
+	backoff := time.Second
+	for attempt := 1; ; attempt++ {
+		if !presenceReconnectSessionAlive() {
+			log.Warnf("Presence refresh reconnect aborted: session gone (attempt %d)", attempt)
+			return
+		}
+		if banUntil := presenceReconnectBanUntil.Load(); banUntil > 0 {
+			if wait := time.Until(time.UnixMilli(banUntil)); wait > 0 {
+				log.Warnf("Presence refresh reconnect waiting %s for temporary ban to expire", wait.Round(time.Second))
+				sleepPresenceRetry(wait)
+				continue
+			}
+			presenceReconnectBanUntil.CompareAndSwap(banUntil, 0)
+		}
+
+		successBase := loginSuccessSeq.Load()
+		failBase := presenceReconnectFailSeq.Load()
+
+		err := cli.Connect()
+		if errors.Is(err, whatsmeow.ErrAlreadyConnected) {
+			log.Infof("Presence refresh reconnect done: already connected")
+			return
+		}
+
+		authenticated := false
+		if err == nil {
+			deadline := time.Now().Add(presenceReconnectAuthTimeout)
+			for time.Now().Before(deadline) {
+				if !presenceReconnectSessionAlive() {
+					log.Warnf("Presence refresh reconnect aborted during auth: session gone")
+					return
+				}
+				if loginSuccessSeq.Load() > successBase && cli.IsConnected() {
+					authenticated = true
+					break
+				}
+				if presenceReconnectFailSeq.Load() > failBase {
+					break
+				}
+				if !cli.IsConnected() {
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
+
+		if authenticated {
+			presenceReconnectBanUntil.Store(0)
+			log.Infof("Presence refresh reconnect complete (attempt %d)", attempt)
+			return
+		}
+
+		if err != nil {
+			log.Warnf("Presence refresh reconnect failed (attempt %d): %v", attempt, err)
+		} else if presenceReconnectFailSeq.Load() > failBase {
+			log.Warnf("Presence refresh auth failed (attempt %d)", attempt)
+			cli.Disconnect()
+		} else {
+			log.Warnf("Presence refresh auth timeout (attempt %d)", attempt)
+			cli.Disconnect()
+		}
+
+		sleep := presenceBackoffJitter(backoff)
+		log.Warnf("Presence refresh reconnect retry in %s", sleep.Round(time.Millisecond))
+		sleepPresenceRetry(sleep)
+		if backoff < presenceReconnectMaxBackoff {
+			backoff *= 2
+			if backoff > presenceReconnectMaxBackoff {
+				backoff = presenceReconnectMaxBackoff
+			}
+		}
+	}
+}
+
+// primePrivacySettings 登录/重连成功后预热自身隐私缓存：
+// ownLastSeenVisible() 在缓存为空时按「不可见」保守处理，若不预热，自身可见时收到的
+// last="deny" 在首个 presence 快照里也不会被标为对方隐藏，直到 App 主动 fresh 查询或隐私变更通知。
+// 用 ignoreCache=false：缓存已有值时立即返回；进程新起（缓存为空）时向 WhatsApp 拉一次。
+func primePrivacySettings() {
+	if cli == nil || !cli.IsLoggedIn() {
+		return
+	}
+	fetchCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	settings, err := cli.TryFetchPrivacySettings(fetchCtx, false)
+	if err != nil {
+		log.Warnf("Failed to prime privacy settings: %v", err)
+		return
+	}
+	log.Infof("Primed privacy settings: lastSeen=%s online=%s", settings.LastSeen, settings.Online)
+}
+
 var debugLogs = flag.Bool("debug", false, "Enable debug logs?")
 var dbDialect = flag.String("db-dialect", "sqlite3", "Database dialect (sqlite3 or postgres)")
 var dbAddress = flag.String("db-address", "file:mdtest.db?_foreign_keys=on", "Database address")
@@ -381,6 +562,10 @@ func main() {
 	// ResubscribeAll（resubscribe proto）负责，断线窗口内丢失的订阅由粘性订阅兜底。
 	var loginSuccessNotified atomic.Bool
 	cli.OnLoginSuccess = func() {
+		// 认证成功信号：refreshpresence 重连循环据此判断真的已登录，而不是只看 Connect() 返回 nil。
+		loginSuccessSeq.Add(1)
+		// 每次连接成功（含重连）都预热/确认自身隐私缓存；缓存已存在时 TryFetch 直接返回，无额外 IQ。
+		go primePrivacySettings()
 		if !loginSuccessNotified.CompareAndSwap(false, true) {
 			return
 		}
@@ -1001,6 +1186,27 @@ func handleCmd(cmd string, args []string) {
 	//			log.Infof("Client is newer than latest")
 	//		}
 	//	}
+	case "refreshpresence":
+		// 唤醒被 WhatsApp 冻结的 presence 推送：整条 websocket 重连，
+		// events.Connected 会重发 available 并 ResubscribeAll，拿到全部联系人的最新快照。
+		// 实测联系人改隐私后，重复 subscribepresence / available 信标都无法解除已订阅
+		// 连接的冻结，只有新连接重订阅能拿到新快照（重连不重新配对、约 2s 恢复）。
+		// Connect 失败必须退避重试：Disconnect 是预期断开（不触发 autoReconnect），
+		// 这里只尝试一次的话，一次网络抖动/TLS 超时就会让该用户 websocket 永久断开。
+		if cli == nil || !cli.IsLoggedIn() {
+			log.Warnf("refreshpresence skipped: not logged in")
+			return
+		}
+		if !presenceRefreshReconnecting.CompareAndSwap(false, true) {
+			log.Infof("Presence refresh already reconnecting, skip duplicate request")
+			return
+		}
+		log.Infof("Presence refresh: reconnecting to reset presence subscriptions")
+		go func() {
+			defer presenceRefreshReconnecting.Store(false)
+			cli.Disconnect()
+			reconnectPresenceWithRetry()
+		}()
 	case "subscribepresence":
 		if len(args) < 1 {
 			log.Errorf("Usage: subscribepresence <jid>")
@@ -1918,24 +2124,47 @@ func handler(rawEvt interface{}) {
 		log.Warnf("PairError (%s/%d): %v", reason, status, evt.Error)
 		emitPairError("pair_complete", reason, evt.Error.Error(), status)
 	case *events.TemporaryBan:
+		if presenceRefreshReconnecting.Load() {
+			log.Warnf("TemporaryBan during presence refresh (code=%d, expire=%v)", int(evt.Code), evt.Expire)
+			if evt.Expire > 0 {
+				presenceReconnectBanUntil.Store(time.Now().Add(evt.Expire).UnixMilli())
+			}
+			markPresenceReconnectFailure()
+			return
+		}
 		if cli.IsLoggedIn() {
 			return
 		}
 		log.Warnf("TemporaryBan (code=%d, expire=%v)", int(evt.Code), evt.Expire)
 		emitPairError("connect", "temp_banned", evt.String(), int(evt.Code))
 	case *events.ClientOutdated:
+		if presenceRefreshReconnecting.Load() {
+			log.Errorf("ClientOutdated during presence refresh (405)")
+			markPresenceReconnectFailure()
+			return
+		}
 		if cli.IsLoggedIn() {
 			return
 		}
 		log.Warnf("ClientOutdated (405)")
 		emitPairError("connect", "client_outdated", "client version outdated", 405)
 	case *events.ConnectFailure:
+		if presenceRefreshReconnecting.Load() {
+			log.Warnf("ConnectFailure during presence refresh (reason=%d): %s", int(evt.Reason), evt.Message)
+			markPresenceReconnectFailure()
+			return
+		}
 		if cli.IsLoggedIn() {
 			return
 		}
 		log.Warnf("ConnectFailure (reason=%d): %s", int(evt.Reason), evt.Message)
 		emitPairError("connect", "connect_failure", evt.Message, int(evt.Reason))
 	case *events.StreamError:
+		if presenceRefreshReconnecting.Load() {
+			log.Warnf("StreamError during presence refresh (code=%s)", evt.Code)
+			markPresenceReconnectFailure()
+			return
+		}
 		if cli.IsLoggedIn() {
 			return
 		}
@@ -2141,6 +2370,11 @@ func handler(rawEvt interface{}) {
 		} else if evt.Type == types.ReceiptTypeDelivered {
 			log.Debugf("%s was delivered to %s at %s", evt.MessageIDs[0], evt.SourceString(), evt.Timestamp)
 		}
+	case *events.PrivacySettings:
+		// 自身隐私设置变更（WhatsApp account sync <privacy> 通知）。
+		// 一次修改可能连发多条相同事件，reportSelfPrivacyChange 负责按 lastSeen 值去重。
+		reportSelfPrivacyChange(string(evt.NewSettings.LastSeen),
+			string(evt.NewSettings.Online), evt.LastSeenChanged)
 	case *events.Presence:
 		// 统一走 PresenceCache：Java 在线时即时送达，掉线时缓冲、重连后按序重放，
 		// 避免重启窗口内的上下线通知丢失。ts 记录事件发生时刻，供 Java 精确还原历史时间。

@@ -184,15 +184,13 @@ func (pc *PresenceCache) Replay() {
 // 所有输出都带 ts（实时事件 ts≈now，重放事件 ts=真实时刻），旧 Java 忽略未知字段，向后兼容。
 func emitPresence(pe *presenceEvent) {
 	data := map[string]any{
-		"state": pe.state,
-		"jid":   pe.jid,
-		"ts":    pe.ts,
+		"state":          pe.state,
+		"jid":            pe.jid,
+		"ts":             pe.ts,
+		"lastSeenHidden": pe.lastSeenHidden,
 	}
 	if pe.lastSeen != "" {
 		data["lastSeen"] = pe.lastSeen
-	}
-	if pe.lastSeenHidden {
-		data["lastSeenHidden"] = true
 	}
 	ProtoOutput(MsgPresence, data)
 }

@@ -50,6 +50,9 @@ const (
 	MsgLoginState = "loginState"
 	MsgPresenceStatus = "presenceStatus" // 每 JID 订阅状态 + presence 新鲜度快照（querypresence 命令响应）
 	MsgDebugResult     = "debugResult"     // 通用调试命令输出快照（debug 命令响应）
+	// MsgSelfPrivacy: 自身隐私设置变更通知（WhatsApp account sync <privacy>）。
+	// 验证阶段仅透传 lastSeen/online 供排查，Server 侧后续接处理。
+	MsgSelfPrivacy = "selfPrivacy"
 )
 
 // protoBackend abstracts where ProtoOutput writes protocol messages.

@@ -48,7 +48,9 @@ func (cli *Client) handlePresence(ctx context.Context, node *waBinary.Node) {
 	}
 	lastSeen := ag.OptionalString("last")
 	if lastSeen == "deny" {
-		evt.LastSeenHidden = true
+		// 自身 Last Seen 隐藏时，WhatsApp 按互斥规则对所有联系人都回 last="deny"；
+		// 不能把它误判为「对方隐藏了 Last Seen」。只有自身可见时才按对方隐藏处理。
+		evt.LastSeenHidden = cli.ownLastSeenVisible()
 	} else if lastSeen != "" {
 		evt.LastSeen = ag.UnixTime("last")
 	}
@@ -57,6 +59,28 @@ func (cli *Client) handlePresence(ctx context.Context, node *waBinary.Node) {
 	} else {
 		cli.dispatchEvent(&evt)
 	}
+}
+
+// ownLastSeenVisible 返回自身账号的 Last Seen 隐私是否为可见（all/contacts/contact_blacklist）。
+// 注意只读进程内缓存；缓存未初始化时**按不可见处理**（保守方向）：未加载前收到的
+// last="deny" 可能是自身隐藏导致的互惠 deny，宁可不标「对方隐藏」也不能误标
+// （误标一旦落库，自身隐私不变时没有 selfPrivacy 通知可清）。登录/重连后会主动预热
+// 隐私缓存，之后的 presence 快照（含 60s 刷新重订）即可正常标记真实隐藏。
+func (cli *Client) ownLastSeenVisible() bool {
+	if cli == nil {
+		return false
+	}
+	val := cli.privacySettingsCache.Load()
+	if val == nil {
+		return false
+	}
+	settings, ok := val.(*types.PrivacySettings)
+	if !ok || settings == nil {
+		return false
+	}
+	return settings.LastSeen == types.PrivacySettingAll ||
+		settings.LastSeen == types.PrivacySettingContacts ||
+		settings.LastSeen == types.PrivacySettingContactBlacklist
 }
 
 // SendPresence updates the user's presence status on WhatsApp.

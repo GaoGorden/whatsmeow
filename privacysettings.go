@@ -173,6 +173,7 @@ func (cli *Client) handlePrivacySettingsNotification(ctx context.Context, privac
 		return
 	}
 	evt := cli.parsePrivacySettings(privacyNode, settings)
+	evt.NewSettings = *settings
 	cli.privacySettingsCache.Store(settings)
 	cli.dispatchEvent(evt)
 }

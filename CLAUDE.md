@@ -182,7 +182,8 @@ Java Server 通过 Unix socket 向 Go 进程发送命令（Windows 与 Linux 一
 | `set-logintype <type> [deviceName]` | 设置登录类型（`waTracker_android`/`wastgo_win`，须在配对命令前发送）。可选第 2 参数 = 按马甲包指定的设备显示名（Server 按 packageName 解析：weseen→"WeSeen"、assist→"WaTracker"）；缺省 `waTracker_android` 回落 "WeSeen"、`wastgo_win` 恒 "WastGo"。仅对新配对生效（DeviceProps.Os 在配对注册时上报） |
 | `reconnect` | 断开并重连 |
 | `logout` | 登出 |
-| `subscribepresence <jid>` | 订阅联系人在线状态（粘性订阅：即使断线发送失败也记录 JID，重连后 `ResubscribeAll` 补发；发送失败不再阻断，`ClearUnsubscribed` 始终执行）。**重加 JID（仍带退订标记）先协议退订（实测无效，best-effort）再订阅**；2s 内无推送则强制重连兜底（重连为唯一可靠重推机制） |
+| `subscribepresence <jid>` | 订阅联系人在线状态（粘性订阅：即使断线发送失败也记录 JID，重连后 `ResubscribeAll` 补发；发送失败不再阻断，`ClearUnsubscribed` 始终执行）。**重加 JID（仍带退订标记）先协议退订（实测无效，best-effort）再订阅**；2s 内无推送则强制重连兜底（重连为唯一可靠重推机制）。⚠️ 已订阅连接上重复 subscribe 会被 WhatsApp 忽略、不重推快照 |
+| `refreshpresence` | 唤醒被 WhatsApp 冻结的 presence 推送（**整连接重连 websocket，不重启 Go 进程**）：`cli.Disconnect()` + 带认证等待/抖动的指数退避重试 `cli.Connect()`（`Connect()` 返回≠认证成功，需等 `OnLoginSuccess`；失败 1s→…→5min 封顶 + ±20% 抖动，重连期间捕获 `ConnectFailure`/`TemporaryBan`/`ClientOutdated`/`StreamError`，`TemporaryBan` 按其 `Expire` 等待），成功后 `events.Connected → ResubscribeAll` 重推全部已订阅联系人的最新快照（重复 subscribepresence / available 信标均无法解除已订阅连接冻结）；日志 `Presence refresh: reconnecting...` 写在 `go.log`，见 `.claude/rules/online-state.md` |
 | `unsubscribepresence <jid>` | **协议退订 + 软退订双层**：① 协议退订（`UnsubscribePresence` 发 `<presence type=unsubscribe>`，whatsmeow 上游无此 API，**实测无效**——服务器不响应停推→重推语义，仅 best-effort）；② 软退订（移出重订阅集 + 标记过滤 + 清空 PresenceCache）。删除/改号 observer 时由 Server 下发 |
 | `checkuser <phones...>` | 检查号码是否注册 WhatsApp |
 | `checklogin` | 回 `loginState`（`linked = cli.Store.ID != nil`）。Java 在每次 attach 后立刻发一次，用于发现「Go 的会话已被 `LoggedOut` 删除、但 `sub_user` 仍 `is_login`」的分裂态。🔴 判据必须是 `Store.ID`，**不是** `IsLoggedIn()`（后者只是 websocket 当前是否已认证，正常重启/断线窗口也是 false） |
@@ -468,6 +469,7 @@ Go 进程通过 `ProtoOutput()` 函数经 socket 输出 **`##PROTO##` 前缀的 
 | `MsgLoginState` | `loginState` | **attach 对账响应**（`checklogin` 命令）：`linked`（`Store.ID != nil`）。⚠️ 只在被问时发，不主动推送；老 Java 不认识该类型时会忽略 |
 | `MsgPresenceStatus` | `presenceStatus` | 每 JID 订阅状态 + presence 新鲜度快照（`querypresence` 命令响应）：`count` / `items[]`（每项 `jid` / `subscribed` + `PresenceCache` 的 latest/lastArrivalMs）。供 Web 管理后台判断监听有效性 |
 | `MsgDebugResult` | `debugResult` | 通用调试命令输出快照（`debug` 命令响应）：`cmd` / `args` / `output`（含命令期间捕获的 proto，截断至末 100KB）/ `ms` |
+| `MsgSelfPrivacy` | `selfPrivacy` | 自身隐私设置变更（WhatsApp account sync `<privacy>` → `events.PrivacySettings`）：`lastSeen` / `online` / `lastSeenChanged` / `ts`。Go 按 `lastSeen` 值去重（一次修改可能连发多条相同通知）；whatsmeow 侧已补 `evt.NewSettings = *settings`（原先未赋值）。Server 收到可见值（all/contacts/contact_blacklist）时立即触发 Go `refreshpresence` 信标并推 data-only FCM `self_privacy` |
 
 **配对失败事件处理（Phase 2，2026-10-23）**：`handler()` 新增 `*events.PairError` / `TemporaryBan` /
 `ClientOutdated` / `ConnectFailure` / `StreamError` 五个分支，全部先 `if cli.IsLoggedIn() { return }`
