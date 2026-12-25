@@ -311,10 +311,6 @@ func (int *DangerousInternalClient) HandleEncryptedMessage(ctx context.Context, 
 	int.c.handleEncryptedMessage(ctx, node)
 }
 
-func (int *DangerousInternalClient) HandleUnencryptedMessage(ctx context.Context, node *waBinary.Node) {
-	int.c.handleUnencryptedMessage(ctx, node)
-}
-
 func (int *DangerousInternalClient) ParseMessageSource(node *waBinary.Node, requireParticipant bool) (source types.MessageSource, err error) {
 	return int.c.parseMessageSource(node, requireParticipant)
 }
