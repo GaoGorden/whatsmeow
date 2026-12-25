@@ -219,10 +219,27 @@ func (s *statusSeenSet) mark(id string) bool {
 //
 // 过滤顺序（全部在下载之前）：自己发的 → 纯 SKDM → protocol（含 REVOKE）→ 非监听集合 → 已处理过。
 func handleStatusMessage(evt *events.Message) {
-	if !statusTrackEnabled.Load() || evt == nil || evt.Message == nil {
+	if evt == nil || evt.Message == nil {
+		return
+	}
+	if !statusTrackEnabled.Load() {
 		return
 	}
 	ctx := context.Background()
+
+	// 诊断日志（2026-12-25）：这条分支此前对所有“到达了但被过滤掉”的情况完全静默，
+	// 无法区分「WhatsApp 没推给 companion」与「推了但 sender 过滤/纯文本丢弃」。
+	// 每条 status@broadcast 先记一行原始形态，再在下面各丢弃分支记原因。
+	log.Infof("status: recv id=%s chat=%s sender=%s senderAlt=%s senderServer=%s fromMe=%v pushName=%q img=%v vid=%v aud=%v extText=%v conv=%v proto=%v skdm=%v",
+		evt.Info.ID, evt.Info.Chat, evt.Info.Sender, evt.Info.SenderAlt, evt.Info.Sender.Server,
+		evt.Info.IsFromMe, evt.Info.PushName,
+		evt.Message.GetImageMessage() != nil,
+		evt.Message.GetVideoMessage() != nil,
+		evt.Message.GetAudioMessage() != nil,
+		evt.Message.GetExtendedTextMessage() != nil,
+		evt.Message.GetConversation() != "",
+		evt.Message.GetProtocolMessage() != nil,
+		evt.Message.GetSenderKeyDistributionMessage() != nil)
 
 	// ① 自己发的动态
 	if evt.Info.IsFromMe {
@@ -242,11 +259,14 @@ func handleStatusMessage(evt *events.Message) {
 	// ④ 发送者是否在监听集合内（Status 的过滤集合按号码过滤）
 	observerJid := normalizeStatusJid(searchPhoneNum(ctx, evt.Info.Sender))
 	if !statusObservers.contains(observerJid) {
+		log.Infof("status: drop unmatched id=%s sender=%s senderAlt=%s resolved=%s observers=%d",
+			evt.Info.ID, evt.Info.Sender, evt.Info.SenderAlt, observerJid, statusObservers.count())
 		return
 	}
 
 	// ⑤ 去重（重放 / 重复派发）
 	if evt.Info.ID == "" || !statusSeen.mark(evt.Info.ID) {
+		log.Infof("status: drop duplicate id=%s observer=%s", evt.Info.ID, observerJid)
 		return
 	}
 
@@ -307,10 +327,15 @@ func handleStatusMessage(evt *events.Message) {
 		// `job.text = m.GetCaption()`，语音恒空（AudioMessage 没有 caption 字段）——
 		// 本改动只砍掉「纯文本」这一种动态，不会让带图动态丢文案。
 		log.Debugf("status: drop text-only status %s from status@broadcast", evt.Info.ID)
+		log.Infof("status: drop text-only id=%s sender=%s observer=%s textLen=%d",
+			evt.Info.ID, evt.Info.Sender, observerJid,
+			len(evt.Message.GetExtendedTextMessage().GetText())+len(evt.Message.GetConversation()))
 		return
 	}
 
 	job.objectKey = statusObjectKey(observerJid, job.statusID, statusMediaExt(job.miniType))
+	log.Infof("status: matched id=%s sender=%s observer=%s kind=%s size=%d",
+		job.statusID, evt.Info.Sender, observerJid, job.kind, job.fileLength)
 	if job.media != nil && job.fileLength > uint64(statusMaxFileBytes) {
 		// 超限：只上报元数据 + 缩略图，不下载媒体（方案 §3.7 的 oversize 口径）。
 		// App 侧据「kind 是媒体但 objectKey 为空」判定该条媒体不可用。
